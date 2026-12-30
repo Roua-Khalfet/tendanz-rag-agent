@@ -68,12 +68,17 @@ def describe() -> dict:
     fallback = os.environ.get("ABACUS_API_KEY") or ""
     source = "LLM_API_KEY" if key else ("ABACUS_API_KEY" if fallback else "aucune")
     active = key or fallback
+    fb_key = os.environ.get("LLM_FALLBACK_API_KEY") or ""
     return {
         "llm_key_source": source,
         "llm_key_preview": (active[:2] + "***") if active else "(aucune clé)",
         "llm_base_url": os.environ.get("LLM_BASE_URL") or os.environ.get("ABACUSAI_BOT_ABACUS_V1")
         or "https://routellm.abacus.ai/v1",
         "llm_model": os.environ.get("LLM_MODEL") or "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "llm_fallback_key_source": "LLM_FALLBACK_API_KEY" if fb_key else "aucune",
+        "llm_fallback_key_preview": (fb_key[:2] + "***") if fb_key else "(aucune clé)",
+        "llm_fallback_base_url": os.environ.get("LLM_FALLBACK_BASE_URL") or "",
+        "llm_fallback_model": os.environ.get("LLM_FALLBACK_MODEL") or "",
         "storage": os.environ.get("TENDANZ_STORAGE", "storage"),
         "env_file": str(ENV_PATH) if ENV_PATH.is_file() else "(absent)",
     }

@@ -51,13 +51,27 @@ l'environnement, dans cet ordre :
 
 | Variable | Rôle | Défaut |
 |---|---|---|
-| `LLM_API_KEY` | clé du fournisseur (obligatoire) | — |
+| `LLM_API_KEY` | clé du fournisseur principal | — |
 | `LLM_BASE_URL` | point d'entrée de l'API | `https://routellm.abacus.ai/v1` |
 | `LLM_MODEL` | modèle de génération et de tool calling | `deepseek-ai/DeepSeek-V4.1-Flash-1214` |
+| `LLM_FALLBACK_API_KEY` | clé du fournisseur **de secours** | — |
+| `LLM_FALLBACK_BASE_URL` | point d'entrée du secours | — |
+| `LLM_FALLBACK_MODEL` | modèle du secours | — |
+| `LLM_FALLBACK_REASONING` | effort de raisonnement du secours (`low`/`medium`/`high`) | — |
+| `LLM_FALLBACK_MAX_TOKENS` | plancher de jetons par appel pour le secours | — |
 | `TENDANZ_STORAGE` | dossier de l'index | `storage` |
 
-Sans clé, l'agent s'arrête proprement avec un message explicite. `python cli.py config` affiche la
-configuration active **sans jamais montrer la clé** (deux caractères puis `***`).
+**Bascule automatique.** L'agent appelle d'abord le fournisseur principal ; si la clé manque, si
+l'API répond 4xx/5xx ou si le réseau échoue, il **rejoue la même requête sur le fournisseur de
+secours** et continue la conversation sans erreur visible. Le secours est donc un simple repli,
+jamais une dépendance : sans lui, le comportement reste celui d'avant.
+
+> Un modèle de raisonnement (gpt-oss, qwen3…) consomme ses jetons dans un champ `reasoning`
+> distinct de `content` : avec un `max_tokens` faible, la réponse revient **vide**. D'où
+> `LLM_FALLBACK_REASONING=low` et `LLM_FALLBACK_MAX_TOKENS=1500` dans le `.env` fourni.
+
+Sans aucune clé, l'agent s'arrête proprement avec un message explicite. `python cli.py config`
+affiche la configuration active **sans jamais montrer la clé** (deux caractères puis `***`).
 
 ---
 
