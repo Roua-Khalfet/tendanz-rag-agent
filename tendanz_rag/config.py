@@ -28,8 +28,7 @@ _LOADED = False
 def load_env(path: Optional[Path] = None, override: bool = False) -> None:
     """Lit `.env` et injecte les variables manquantes dans `os.environ`.
 
-    Appelée automatiquement à l'import des modules qui en ont besoin
-    (`llm.py`, `store.py`, `business.py`, `app.py`).
+    Appelée par `app.py`, `cli.py` et `llm.py`.
     """
     global _LOADED
     p = Path(path) if path else ENV_PATH
@@ -55,30 +54,15 @@ def load_env(path: Optional[Path] = None, override: bool = False) -> None:
         return
 
 
-def get(name: str, default: str = "") -> str:
-    """Variable d'environnement (après chargement du `.env`)."""
-    load_env()
-    return os.environ.get(name, default)
-
-
 def describe() -> dict:
-    """Résumé sans secret : ce qui est configuré et d'où ça vient (pour l'UI/CLI)."""
-    load_env()
-    key = os.environ.get("LLM_API_KEY") or ""
-    fallback = os.environ.get("ABACUS_API_KEY") or ""
-    source = "LLM_API_KEY" if key else ("ABACUS_API_KEY" if fallback else "aucune")
-    active = key or fallback
-    fb_key = os.environ.get("LLM_FALLBACK_API_KEY") or ""
+    """Configuration active, sans aucun secret (CLI et interface)."""
+    from .llm import LLMClient
+
+    providers = LLMClient().providers
     return {
-        "llm_key_source": source,
-        "llm_key_preview": (active[:2] + "***") if active else "(aucune clé)",
-        "llm_base_url": os.environ.get("LLM_BASE_URL") or os.environ.get("ABACUSAI_BOT_ABACUS_V1")
-        or "https://routellm.abacus.ai/v1",
-        "llm_model": os.environ.get("LLM_MODEL") or "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-        "llm_fallback_key_source": "LLM_FALLBACK_API_KEY" if fb_key else "aucune",
-        "llm_fallback_key_preview": (fb_key[:2] + "***") if fb_key else "(aucune clé)",
-        "llm_fallback_base_url": os.environ.get("LLM_FALLBACK_BASE_URL") or "",
-        "llm_fallback_model": os.environ.get("LLM_FALLBACK_MODEL") or "",
-        "storage": os.environ.get("TENDANZ_STORAGE", "storage"),
-        "env_file": str(ENV_PATH) if ENV_PATH.is_file() else "(absent)",
+        "modele": providers[0].model if providers else "aucune clé LLM configurée",
+        "point_d_acces": providers[0].base_url if providers else "",
+        "modele_secours": ", ".join(p.model for p in providers[1:]) or "aucun",
+        "stockage": os.environ.get("TENDANZ_STORAGE") or "storage",
+        "fichier_env": str(ENV_PATH) if ENV_PATH.is_file() else "absent",
     }

@@ -3,9 +3,7 @@
 .env.local
 
 # Index généré (reconstruit par `python cli.py init`)
-storage/*.sqlite
-storage/*.sqlite-journal
-storage/*.wal
+storage/
 
 # Cache Python
 __pycache__/
@@ -26,3 +24,6 @@ Thumbs.db
 _tmp/
 *.tmp
 *.log
+
+# Outils locaux
+.abacusai-bot/

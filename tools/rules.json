@@ -1,13 +1,8 @@
 {
-  "commentaire": "Règles de calcul SYNTHÉTIQUES (hypothèses d'exercice), à ne pas confondre avec le contenu des CG.",
-  "franchise_type_auto": 350.0,
-  "franchise_type_auto_jeune_conducteur": 800.0,
-  "seuil_jeune_conducteur_annees_permis": 3,
-  "franchise_type_mrh": 300.0,
-  "franchise_type_sante": 0.0,
-  "plafond_vehicule_neuf_mois": 24,
-  "vetuste_par_annee": 0.05,
-  "vetuste_plafond": 0.4,
-  "delai_declaration_jours": 5,
-  "taux_tm_standard": 0.2
+  "commentaire": "Hypothèses d'exercice, absentes des CG. Bases de remboursement indicatives : à vérifier avant tout usage réel.",
+  "novice_annees_permis": 3,
+  "base_remboursement": {
+    "consultation généraliste": {"base_eur": 30.0, "taux_regime_obligatoire_pct": 70, "participation_forfaitaire_eur": 2.0},
+    "consultation spécialiste": {"base_eur": 31.5, "taux_regime_obligatoire_pct": 70, "participation_forfaitaire_eur": 2.0}
+  }
 }

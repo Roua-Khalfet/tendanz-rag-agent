@@ -1,33 +1,31 @@
 """
-Découpage des CG en chunks « métier » (articles, sections numérotées, glossaire).
+Découpage structurel des CG.
 
-Principe : on coupe d'abord sur la structure du document (titres d'articles,
-sections numérotées), puis on recoupe les blocs trop longs avec chevauchement.
-Chaque chunk conserve ses métadonnées : document, page, section, type.
+On coupe sur les titres (articles, 2.11, « > Ce qui est exclu », glossaire) et chaque
+extrait garde son fil d'Ariane : « 2.11 Bris des glaces > Ce qui est exclu ». Sans lui,
+une exclusion isolée ne dit plus à quelle garantie elle se rapporte.
+La page est suivie ligne par ligne : la citation pointe la vraie page de l'extrait.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from typing import List
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
-# Titres structurants rencontrés dans les CG d'assurance
-_HEADING_PATTERNS = [
-    # "Article 9 - Résiliation du contrat" / "ARTICLE 11 EXCLUSIONS"
-    re.compile(r"^(?:Article|ARTICLE|Art\.)\s+\d+\s*(?:[-–—:]|\s)\s*(.{3,120})$"),
-    # "9.1. Cas et conditions de résiliation" / "5.2 - Résiliation par l'assuré"
-    re.compile(r"^(\d{1,2}(?:\.\d{1,2}){1,3})\s*[-–—.]?\s*(.{3,120})$"),
-    # "> 3. Bris des glaces (risque D)" / "> Ce que nous garantissons"
-    re.compile(r"^>\s*(.{3,120})$"),
-    # "Titre II - Exposé des garanties"
-    re.compile(r"^(?:Titre|TITRE|Chapitre|CHAPITRE|Section|SECTION)\s+[IVXLC\d]+\s*[-–—:]\s*(.{3,120})$"),
-    # "2.11 Bris des glaces"
-    re.compile(r"^(\d{1,2}\.\d{1,2})\s+(.{3,120})$"),
-    # Glossaire : terme en majuscules sur sa ligne
-    re.compile(r"^([A-ZÀ-ÖØ-Þ][A-ZÀ-ÖØ-Þ\s’'\-]{3,60})$"),
+_UP = "A-ZÀ-ÖØ-Þ"
+
+# (niveau, motif) — un titre de niveau n referme tous les titres de niveau >= n
+_HEADINGS: List[Tuple[int, re.Pattern]] = [
+    (0, re.compile(r"^(?:Titre|TITRE|Chapitre|CHAPITRE)\s+[IVXLC\d]+\b.{3,}$")),
+    (2, re.compile(r"^(?:Article|ARTICLE)\s+\d+\.\d+\b.{3,}$")),
+    (1, re.compile(r"^(?:Article|ARTICLE)\s+\d+\b.{3,}$")),
+    (1, re.compile(rf"^\d{{1,2}}\s*[-–]\s*[{_UP}]{{3,}}.*$")),               # 5 - RÉSILIATION DU CONTRAT
+    (1, re.compile(rf"^\d{{1,2}}\.\s+[{_UP}].{{8,}}\?$")),                    # 6. Que devez-vous faire … ?
+    (2, re.compile(rf"^\d{{1,2}}\.\d{{1,2}}\s*[-–.]?\s*[{_UP}].{{2,}}$")),    # 2.11 Bris des glaces
+    (3, re.compile(rf"^[a-z]\)\s+[{_UP}].{{4,70}}$")),                          # a) Résiliation par l'Adhérent
+    (3, re.compile(r"^>\s*\S.{2,}$")),                                        # > Ce qui est exclu
+    (4, re.compile(rf"^[{_UP}][{_UP}\s’'()\-]{{4,60}}$")),                    # GLOSSAIRE : TERME
 ]
-
-_NOISE = re.compile(r"^[\s\.\-–—_•·|]+$")
 
 
 @dataclass
@@ -39,147 +37,114 @@ class Chunk:
     page_start: int
     page_end: int
     section: str
-    kind: str                      # "article" | "glossaire" | "tableau" | "texte"
+    kind: str            # "texte" | "tableau"
     text: str
-    meta: dict = field(default_factory=dict)
-
-    @property
-    def n_chars(self) -> int:
-        return len(self.text)
 
 
-def _looks_like_heading(line: str) -> bool:
+def heading_level(line: str) -> Optional[int]:
     s = line.strip()
-    if not s or len(s) > 130:
-        return False
-    if _NOISE.match(s):
-        return False
-    if s.endswith(".") and not re.match(r"^\d", s):
-        return False
-    for pat in _HEADING_PATTERNS:
+    if not 3 < len(s) <= 130 or (s.endswith((".", ";", ",")) and not s.isupper()):
+        return None
+    for level, pat in _HEADINGS:
         if pat.match(s):
-            return True
-    return False
+            return level
+    return None
 
 
-def _heading_label(line: str) -> str:
-    return re.sub(r"\s+", " ", line.strip())[:140]
-
-
-def _is_toc_page(text: str) -> bool:
-    """Les pages de sommaire (suite de points + numéro) ne doivent pas être indexées."""
+def _is_toc(text: str) -> bool:
     lines = [l for l in text.splitlines() if l.strip()]
-    if len(lines) < 5:
-        return False
-    dotted = sum(1 for l in lines if re.search(r"\.{5,}", l))
-    return dotted >= max(4, int(0.4 * len(lines)))
+    dotted = sum(bool(re.search(r"\.{5,}|(?:\. ){5,}", l)) for l in lines)
+    return len(lines) >= 5 and dotted >= 0.35 * len(lines)
 
 
-def split_document(
-    doc_id: str,
-    doc_title: str,
-    product: str,
-    pages: List[dict],
-    max_chars: int = 1600,
-    min_chars: int = 220,
-    overlap: int = 180,
-) -> List[Chunk]:
-    """pages: [{'page_no': int, 'text': str}, ...] -> liste de chunks."""
-    # 1) Concaténation en conservant la page de chaque ligne
-    lines: List[tuple] = []  # (page_no, line)
-    for p in pages:
-        text = p["text"]
-        if _is_toc_page(text):
-            continue
-        for line in text.splitlines():
-            lines.append((p["page_no"], line))
+def _toc_titles(pages: List) -> set:
+    """Titres « 9. Le tableau des franchises » du sommaire : reconnus comme chapitres dans le corps.
 
-    # 2) Découpage sur les titres
-    blocks: List[dict] = []
-    cur = {"section": "", "page": None, "lines": []}
-    for page_no, line in lines:
-        if _looks_like_heading(line):
-            if cur["lines"]:
-                blocks.append(cur)
-            cur = {"section": _heading_label(line), "page": page_no, "lines": [line]}
-        else:
-            if cur["page"] is None:
-                cur["page"] = page_no
-            cur["lines"].append(line)
-    if cur["lines"]:
-        blocks.append(cur)
+    Leur forme seule ne suffit pas, une liste numérotée d'exclusions s'écrit pareil.
+    """
+    return {re.sub(r"\s+", " ", m.group(1)).strip()
+            for p in pages if _is_toc(p.text)
+            for m in re.finditer(r"^(\d{1,2}\.\s+\S.{3,90}?)\s*(?:\.{5,}|(?:\. ){5,})", p.text, re.M)}
 
-    # 3) Recoupe les blocs trop longs + fusionne les blocs trop courts
+
+def split_document(doc_id: str, doc_title: str, product: str, pages: List,
+                   max_chars: int = 1400, overlap_lines: int = 2) -> List[Chunk]:
     chunks: List[Chunk] = []
-    buf_text = ""
+
+    def emit(lines: List[Tuple[int, str]], section: str, kind: str = "texte"):
+        text = "\n".join(l for _, l in lines).strip()
+        if len(re.sub(r"\W", "", text)) < 25:
+            return
+        chunks.append(Chunk(f"{doc_id}:{len(chunks):04d}", doc_id, doc_title, product,
+                            lines[0][0], lines[-1][0], section, kind, text))
+
+    # 1) blocs = (niveau, fil d'Ariane, lignes)
+    stack: List[Tuple[int, str]] = []
+    blocks: List[Tuple[int, str, List[Tuple[int, str]]]] = []
+    tables: List[Tuple[str, int, List[str]]] = []
+    current: List[Tuple[int, str]] = []
+    level = 9
+
+    def path() -> str:
+        return " > ".join(t for _, t in stack)[:220]
+
+    chapters = _toc_titles(pages)
+    for p in pages:
+        if not _is_toc(p.text):
+            for line in p.text.splitlines():
+                if not line.strip():
+                    continue
+                lv = 1 if line.strip() in chapters else heading_level(line)
+                if lv is not None:
+                    if current:
+                        blocks.append((level, path(), current))
+                    stack = [s for s in stack if s[0] < lv]
+                    # « 10.1 » n'appartient pas au chapitre 8 dont on aurait raté la fin
+                    num = re.match(r"(\d+)\.\d", line.strip())
+                    if num and lv == 2:
+                        stack = [s for s in stack if not re.match(r"\d", s[1]) or re.match(rf"{num[1]}\b", s[1])]
+                    stack += [(lv, re.sub(r"^>\s*", "", line.strip()))]
+                    current, level = [(p.page_no, line)], lv
+                else:
+                    current.append((p.page_no, line))
+        for t in p.tables:
+            tables.append((path(), p.page_no, t))
+    if current:
+        blocks.append((level, path(), current))
+
+    # 2) regroupement des petites sections voisines, recoupe des longues
+    buf: List[Tuple[int, str]] = []
     buf_section = ""
-    buf_page_start = None
-    buf_page_end = None
-
-    def flush():
-        nonlocal buf_text, buf_section, buf_page_start, buf_page_end
-        txt = buf_text.strip()
-        if len(txt) >= min_chars:
-            chunks.append(
-                Chunk(
-                    chunk_id=f"{doc_id}:{len(chunks):04d}",
-                    doc_id=doc_id,
-                    doc_title=doc_title,
-                    product=product,
-                    page_start=buf_page_start or 1,
-                    page_end=buf_page_end or buf_page_start or 1,
-                    section=buf_section,
-                    kind="article" if buf_section else "texte",
-                    text=txt,
-                )
-            )
-        buf_text = ""
-        buf_section = ""
-        buf_page_start = None
-        buf_page_end = None
-
-    for b in blocks:
-        text = "\n".join(b["lines"]).strip()
-        if not text:
+    size = lambda ls: sum(len(l) + 1 for _, l in ls)
+    for lv, section, lines in blocks:
+        # une nouvelle garantie / un nouvel article ne se mélange pas avec la précédente
+        if buf and (size(buf) + size(lines) > max_chars or (lv <= 2 and size(buf) > 200)):
+            emit(buf, buf_section)
+            buf = []
+        if size(lines) <= max_chars:
+            if not buf or lv <= 2:      # un reliquat court ne donne pas son titre à la section suivante
+                buf_section = section
+            buf += lines
             continue
-        if len(text) <= max_chars:
-            # petite section : on l'agrège au tampon courant
-            if buf_text and len(buf_text) + len(text) > max_chars:
-                flush()
-            if not buf_text:
-                buf_section = b["section"]
-                buf_page_start = b["page"]
-            buf_text += ("\n\n" if buf_text else "") + text
-            buf_page_end = b["page"]
-            if len(buf_text) >= max_chars:
-                flush()
-        else:
-            flush()
-            # découpe en fenêtres avec chevauchement
-            start = 0
-            while start < len(text):
-                end = min(len(text), start + max_chars)
-                if end < len(text):
-                    cut = text.rfind("\n", start, end)
-                    if cut > start + max_chars // 2:
-                        end = cut
-                piece = text[start:end].strip()
-                if len(piece) >= min_chars:
-                    chunks.append(
-                        Chunk(
-                            chunk_id=f"{doc_id}:{len(chunks):04d}",
-                            doc_id=doc_id,
-                            doc_title=doc_title,
-                            product=product,
-                            page_start=b["page"],
-                            page_end=b["page"],
-                            section=b["section"],
-                            kind="article",
-                            text=piece,
-                        )
-                    )
-                if end >= len(text):
-                    break
-                start = max(end - overlap, start + 1)
-    flush()
+        win: List[Tuple[int, str]] = []
+        for ln in lines:
+            if win and size(win) + len(ln[1]) > max_chars:
+                emit(win, section)
+                win = win[-overlap_lines:]
+            win.append(ln)
+        emit(win, section)
+    if buf:
+        emit(buf, buf_section)
+
+    # 3) tableaux : l'en-tête est répété dans chaque morceau
+    for section, page_no, rows in tables:
+        if not rows:
+            continue
+        head, part = rows[0], [(page_no, rows[0])]
+        for r in rows[1:]:
+            if len(part) > 1 and size(part) + len(r) > max_chars:
+                emit(part, section, "tableau")
+                part = [(page_no, head)]
+            part.append((page_no, r))
+        emit(part, section, "tableau")
     return chunks

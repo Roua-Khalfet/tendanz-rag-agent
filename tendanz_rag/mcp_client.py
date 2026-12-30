@@ -1,88 +1,88 @@
 """
-Client MCP côté agent : lance le serveur (stdio) et expose ses outils comme des
-fonctions appelables par le LLM.
+Client MCP : lance le serveur d'outils (stdio), découvre ses outils et les appelle.
 
-Si le serveur MCP n'est pas joignable, l'agent fonctionne quand même (mode dégradé
-sans outil métier) : on ne bloque jamais la réponse RAG.
+Si le serveur ne démarre pas, `available` vaut False et l'agent continue avec les CG
+seules, en le signalant.
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+from contextlib import AsyncExitStack
 from typing import Any, Dict, List, Optional
 
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MCP_SERVER_SCRIPT = os.path.join(HERE, "tools", "mcp_server.py")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER_SCRIPT = os.path.join(ROOT, "tools", "mcp_server.py")
+
+
+def _server_env() -> Dict[str, str]:
+    """Environnement du serveur, sans les clés d'API : il n'en a pas besoin."""
+    return {k: v for k, v in os.environ.items() if not k.upper().endswith(("KEY", "TOKEN", "SECRET"))}
 
 
 class MCPToolbox:
-    """Ouvre une session MCP stdio et exécute les outils."""
-
     def __init__(self, command: Optional[str] = None, args: Optional[List[str]] = None):
-        self.command = command or sys.executable
-        self.args = args or [MCP_SERVER_SCRIPT]
-        self._cm = None
-        self._session = None
-        self._tools: List[dict] = []
+        self.command, self.args = command or sys.executable, args or [SERVER_SCRIPT]
         self.error: Optional[str] = None
+        self._stack = AsyncExitStack()
+        self._session = None
+        self._tools: List[Any] = []
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "MCPToolbox":
         try:
             from mcp import ClientSession, StdioServerParameters
             from mcp.client.stdio import stdio_client
 
-            params = StdioServerParameters(command=self.command, args=self.args, env=dict(os.environ))
-            self._cm = stdio_client(params)
-            self._read, self._write = await self._cm.__aenter__()
-            self._session = ClientSession(self._read, self._write)
-            await self._session.__aenter__()
-            await self._session.initialize()
-            res = await self._session.list_tools()
-            self._tools = [
-                {
-                    "name": t.name,
-                    "description": (t.description or "").strip(),
-                    "input_schema": t.inputSchema,
-                }
-                for t in res.tools
-            ]
-        except Exception as exc:  # mode dégradé
-            self.error = str(exc)
-            self._tools = []
+            params = StdioServerParameters(command=self.command, args=self.args, env=_server_env())
+            read, write = await self._stack.enter_async_context(stdio_client(params))
+            session = await self._stack.enter_async_context(ClientSession(read, write))
+            await session.initialize()
+            self._tools = list((await session.list_tools()).tools)
+            self._session = session
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            await self._close()
         return self
 
-    async def __aexit__(self, *exc_info):
+    async def _close(self) -> None:
         try:
-            if self._session:
-                await self._session.__aexit__(*exc_info)
-            if self._cm:
-                await self._cm.__aexit__(*exc_info)
+            await self._stack.aclose()
         except Exception:
             pass
+
+    async def __aexit__(self, *exc_info) -> None:
+        self._session = None
+        await self._close()
 
     @property
     def available(self) -> bool:
         return self._session is not None
 
+    @property
+    def names(self) -> List[str]:
+        return [t.name for t in self._tools]
+
     def tool_schemas(self) -> List[dict]:
-        """Format OpenAI tool calling."""
-        return [
-            {"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                              "parameters": t["input_schema"]}}
-            for t in self._tools
-        ]
+        """Outils découverts, au format « function calling » OpenAI."""
+        return [{"type": "function", "function": {
+            "name": t.name, "description": " ".join((t.description or "").split()),
+            "parameters": _slim(t.input_schema)}} for t in self._tools]
 
     async def call(self, name: str, arguments: Dict[str, Any]) -> str:
-        if not self._session:
-            return json.dumps({"error": "Serveur MCP indisponible."})
+        if self._session is None:
+            return json.dumps({"erreur": "Serveur MCP indisponible."}, ensure_ascii=False)
         try:
-            res = await self._session.call_tool(name, arguments or {})
-            parts = []
-            for c in res.content:
-                txt = getattr(c, "text", None)
-                if txt:
-                    parts.append(txt)
-            return "\n".join(parts) if parts else json.dumps({"result": "ok"})
+            res = await self._session.call_tool(name, arguments)
+            return "\n".join(c.text for c in res.content if getattr(c, "text", None)) or "{}"
         except Exception as exc:
-            return json.dumps({"error": f"Échec de l'outil {name} : {exc}"})
+            return json.dumps({"erreur": f"Échec de {name} : {exc}"}, ensure_ascii=False)
+
+
+def _slim(schema: Any) -> Any:
+    """Retire les `title` générés par Pydantic (jetons inutiles à chaque appel)."""
+    if isinstance(schema, dict):
+        return {k: _slim(v) for k, v in schema.items() if not (k == "title" and isinstance(v, str))}
+    if isinstance(schema, list):
+        return [_slim(v) for v in schema]
+    return schema
