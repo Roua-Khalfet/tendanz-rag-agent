@@ -1,14 +1,12 @@
-"""
-Extraction des tableaux d'une page (franchises, plafonds, délais, niveaux de garantie).
+"""Extrait les tableaux (franchises, plafonds, délais, niveaux de garantie).
 
-Chaque ligne devient autonome : « libellé : AS 1 = 100% ; AS 2 = 125% » ou
-« circonstance | délai ». Un tableau n'est retenu que si presque tout le texte de sa
-zone est récupéré ; sinon la zone reste dans le texte courant et rien n'est perdu.
+Chaque ligne doit se comprendre seule, par exemple « Consultation : AS 1 = 100% ; AS 2 = 125% ».
+Si une partie du tableau est mal lue, on y renonce et son contenu reste dans le texte normal.
 """
 from __future__ import annotations
 
 import re
-from typing import List
+from typing import List, Optional
 
 
 def _c(cell) -> str:
@@ -17,10 +15,10 @@ def _c(cell) -> str:
 
 
 def _grid_rows(page, tab, header: List[str]) -> List[str]:
-    """Tableau à niveaux (AS 1 … AS 6) : on relit les mots par position.
+    """Lit un tableau à niveaux (AS 1 à AS 6) d'après la position des mots.
 
-    Les lignes sans bordure sont fusionnées par le détecteur ; la position x des
-    mots, elle, dit toujours à quel niveau appartient une valeur.
+    PyMuPDF fusionne les lignes sans bordure, mais l'abscisse d'une valeur suffit à savoir
+    à quel niveau elle appartient.
     """
     cells = [c for c in tab.rows[0].cells]
     cols = [(cells[i][0], cells[i][2], h) for i, h in enumerate(header) if i and h and cells[i]]
@@ -51,17 +49,47 @@ def _grid_rows(page, tab, header: List[str]) -> List[str]:
     return out
 
 
+def _labelled_rows(raw: List[list]) -> Optional[List[str]]:
+    """Tableau de trois colonnes ou plus : chaque valeur est écrite avec le titre de sa colonne.
+
+    Une case vide a un sens (prestation non incluse, par exemple), il faut donc la garder.
+    PyMuPDF la distingue d'une case fusionnée : "" pour la première, None pour la seconde.
+    """
+    if len(raw[0]) < 3:
+        return None
+    # La première ligne peut être un simple titre qui couvre tout le tableau
+    start = next((i for i, r in enumerate(raw[:2]) if sum(bool(_c(c)) for c in r[1:]) >= 2), None)
+    if start is None or start + 1 >= len(raw):
+        return None
+    header = [_c(c) for c in raw[start]]
+    body = [[_c(c) for c in r] for r in raw[start + 1:] if None not in r[1:] and any(map(_c, r))]
+    # Inutile d'alourdir un tableau qui se lit déjà bien
+    if not all(header[1:]) or all(all(r[1:]) and len(set(r)) == len(r) for r in body):
+        return None
+    out = [" | ".join(filter(None, map(_c, r))) for r in raw[:start + 1]]
+    for r in raw[start + 1:]:
+        filled = [_c(c) for c in r if _c(c)]
+        if not filled:
+            continue
+        if None in r[1:]:               # valeur commune à plusieurs colonnes
+            out.append(" | ".join(filled))
+            continue
+        cells = [f"{h} = {_c(c) or '(case vide)'}" for h, c in zip(header, r) if h]
+        out.append((f"{_c(r[0])} : " if not header[0] and _c(r[0]) else "") + " ; ".join(cells))
+    return out
+
+
 def extract_page_tables(page) -> List[dict]:
-    """[{'bbox': Rect, 'rows': [str, ...]}] — la première ligne est l'en-tête."""
+    """Tableaux de la page, avec leur zone et leurs lignes (la première est l'en-tête)."""
     import pymupdf
 
     out: List[dict] = []
-    # Un tableau de CG est tracé : sans filets ni cadres, inutile de lancer la détection.
+    # Pas de traits sur la page, donc pas de tableau : on évite une détection lente
     strokes = sum(it[0] in ("l", "re") for d in page.get_drawings() for it in d["items"])
     if strokes < 20:
         return out
-    # Le modèle de mise en page optionnel de PyMuPDF coûte ~1 s par page pour des
-    # tableaux identiques sur nos CG (vérifié) : on s'en passe le temps de l'appel.
+    # L'analyse de mise en page de PyMuPDF ajoute environ 1 s par page et trouve les mêmes
+    # tableaux dans nos CG : on la coupe le temps de l'appel.
     layout = getattr(pymupdf, "_get_layout", None)
     try:
         if layout is not None:
@@ -73,19 +101,22 @@ def extract_page_tables(page) -> List[dict]:
         if layout is not None:
             pymupdf._get_layout = layout
     for t in tabs:
-        data = [[_c(c) for c in r] for r in t.extract()]
+        raw = t.extract()
+        data = [[_c(c) for c in r] for r in raw]
         data = [r for r in data if any(r)]
         if len(data) < 2 or t.col_count < 2:
             continue
         header = data[0]
-        levels = [h for h in header[1:] if h]
+        levels, plain = [h for h in header[1:] if h], None
         if len(levels) >= 4 and all(len(h) <= 12 for h in levels):
             rows = ["Niveaux : " + " | ".join(levels) + (f" — {header[0]}" if header[0] else "")]
             rows += _grid_rows(page, t, header)
         else:
-            rows = [" | ".join(dict.fromkeys(c for c in r if c)) for r in data]
+            plain = [" | ".join(dict.fromkeys(c for c in r if c)) for r in data]
+            rows = _labelled_rows(raw) or plain
         inside = len(re.sub(r"\W", "", page.get_text("text", clip=t.bbox)))
-        got = len(re.sub(r"\W", "", " ".join(rows)))
+        read = [c for r in data for c in r] if plain else rows      # sans compter les titres répétés
+        got = len(re.sub(r"\W", "", " ".join(read)))
         if inside < 60 or got < 0.85 * inside:
             continue
         out.append({"bbox": pymupdf.Rect(t.bbox), "rows": rows})

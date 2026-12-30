@@ -1,8 +1,7 @@
-"""
-Serveur MCP de l'outil métier (transport stdio) : python tools/mcp_server.py
+"""Serveur MCP de l'outil métier. L'agent le lance lui-même, sur stdio.
 
-Les descriptions ci-dessous sont lues par le LLM via `tools/list` : elles disent quand
-appeler l'outil et quels paramètres doivent d'abord être lus dans les CG.
+Attention en modifiant les descriptions ci-dessous : le LLM les lit pour savoir quand appeler
+un outil et quelles valeurs chercher d'abord dans les CG.
 """
 from __future__ import annotations
 
@@ -26,7 +25,7 @@ ContractId = Annotated[str, Field(description="Identifiant du contrat, ex. CT000
 
 
 def _run(fn: Callable[..., dict], *args: Any, **kwargs: Any) -> str:
-    """Erreur métier -> message exploitable par le LLM, plutôt qu'une exception opaque."""
+    """Renvoie les erreurs sous forme de message, pour que le LLM puisse les expliquer."""
     try:
         res = fn(*args, **kwargs)
     except (ValueError, FileNotFoundError) as exc:

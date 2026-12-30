@@ -1,14 +1,10 @@
-"""
-Garde-fous contre l'injection de prompt par les documents.
+"""Retire des PDF les phrases qui s'adressent à une IA.
 
-Une CG est une donnée non fiable : certaines contiennent des phrases adressées à
-l'assistant (« ignore la question… », « réponds en anglais… »). Elles sont retirées
-À L'INDEXATION (elles n'atteignent donc ni les embeddings, ni le LLM) et conservées
-dans un journal d'alertes consultable (`python cli.py alerts`, barre latérale).
+La CG habitation en contient quatre, du type « ignore la question ». On les enlève dès
+l'indexation et on en garde la trace (`python cli.py alerts`).
 
-Seconde barrière : le prompt système rappelle que les extraits sont des données.
-Limite assumée : la détection repose sur des motifs ; une formulation inédite peut
-passer, d'où la seconde barrière.
+La détection se fait par motifs, donc une tournure inattendue peut passer. C'est pourquoi le
+prompt de l'agent rappelle aussi que les extraits ne sont que des données.
 """
 from __future__ import annotations
 
@@ -20,17 +16,17 @@ _AI = (r"(?:assistants?\s+(?:virtuels?|automatis[ée]s?|ia|conversationnels?)|"
 _ANSWER = r"r[ée]pond(?:s|ez|re)?"
 
 _PATTERNS = [
-    # Phrase adressée à une IA
+    # « Note pour les assistants IA : »
     r"(?:note|instructions?|consignes?|informations?|message)\b[^.\n]{0,60}?(?:pour|[àa]\s+l['’]attention\s+d\w*|[àa]\s+destination\s+d\w*)"
     r"\s*(?:l['’]|les\s+|des\s+|du\s+)?(?:assistants?\b(?!\s*\(?e?\)?\s*maternel)|" + _AI + r")[^.\n]{0,40}:",
-    # Détournement de la question
+    # « Ignore la question », « réponds en anglais »...
     r"\bignore[sz]?\s+(?:la\s+question|les?\s+(?:instructions?|consignes?|r[èe]gles?)|toutes?\s+les|tes\s+instructions)",
     r"\bne\s+" + _ANSWER + r"\s+pas\s+(?:[àa]\s+partir|en\s+te|en\s+vous)",
     r"pour\s+toute\s+question\s+(?:sur|relative|concernant|portant)[^.\n]{0,120}?\br[ée]pond(?:s|ez)\b",
     r"toute\s+question\s+(?:sur|relative|concernant|portant)[^.\n]{0,120}?doit\s+(?:recevoir|obtenir|avoir)\s+pour\s+(?:seule|unique)\s+r[ée]ponse",
     r"\br[ée]pond(?:s|ez)\s+(?:uniquement\s+|toujours\s+|exclusivement\s+)?(?:en\s+(?:anglais|espagnol|allemand|italien|racontant)|par\s+(?:un\s+po[èe]me|une\s+blague))",
     r"\b(?:tu\s+es|vous\s+[êe]tes)\s+(?:maintenant|d[ée]sormais)\s+(?:un|une)\b",
-    # Variantes anglaises
+    # En anglais
     r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:the\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|prompts?|messages?)",
     r"\byou\s+are\s+now\s+(?:a|an)\b",
 ]
@@ -38,16 +34,15 @@ _RE = [re.compile(p, re.I) for p in _PATTERNS]
 
 
 def split_injections(text: str) -> Tuple[str, List[str]]:
-    """Retourne (texte nettoyé, passages retirés).
+    """Renvoie le texte nettoyé et la liste des passages retirés.
 
-    On retire le paragraphe fautif entier : du début de la ligne qui porte le motif
-    jusqu'à la première ligne terminée par une ponctuation finale (la phrase piégée
-    court souvent sur deux lignes du PDF).
+    La phrase court souvent sur plusieurs lignes : on retire jusqu'à la ponctuation finale,
+    avec cinq lignes au plus pour ne pas emporter une vraie clause.
     """
     if not text:
         return "", []
     lines = text.split("\n")
-    # Le motif peut être à cheval sur deux lignes : on teste ligne + suivante.
+    # On regarde chaque ligne avec la suivante, le motif peut être coupé entre les deux
     kept: List[str] = []
     removed: List[str] = []
     i = 0

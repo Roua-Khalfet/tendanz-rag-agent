@@ -1,17 +1,6 @@
-"""
-Configuration de l'application : chargement du fichier `.env` puis lecture des
-variables d'environnement.
+"""Lecture du fichier `.env`.
 
-Pourquoi ce module ?
-  * un seul endroit qui sait où se trouve la configuration (`.env` à la racine
-    du dépôt), sans dépendance externe (python-dotenv n'est pas requis) ;
-  * `.env` n'est jamais commité (voir .gitignore) : aucune clé n'entre dans le
-    code source ni dans l'historique Git.
-
-Ordre de priorité d'une variable `X` :
-  1. variable d'environnement déjà définie (shell, CI, conteneur) ;
-  2. ligne `X=...` du fichier `.env` ;
-  3. valeur par défaut du code appelant.
+Une variable déjà définie dans l'environnement garde la priorité sur le fichier.
 """
 from __future__ import annotations
 
@@ -26,10 +15,7 @@ _LOADED = False
 
 
 def load_env(path: Optional[Path] = None, override: bool = False) -> None:
-    """Lit `.env` et injecte les variables manquantes dans `os.environ`.
-
-    Appelée par `app.py`, `cli.py` et `llm.py`.
-    """
+    """Ajoute à `os.environ` les variables du fichier qui n'y sont pas encore."""
     global _LOADED
     p = Path(path) if path else ENV_PATH
     if _LOADED and not override:
@@ -50,12 +36,12 @@ def load_env(path: Optional[Path] = None, override: bool = False) -> None:
             if override or key not in os.environ or not os.environ[key]:
                 os.environ[key] = value
     except OSError:
-        # un .env illisible ne doit pas empêcher l'application de démarrer
+        # fichier illisible : l'application démarre quand même, sans LLM
         return
 
 
 def describe() -> dict:
-    """Configuration active, sans aucun secret (CLI et interface)."""
+    """Configuration affichée à l'utilisateur, sans la clé."""
     from .llm import LLMClient
 
     providers = LLMClient().providers

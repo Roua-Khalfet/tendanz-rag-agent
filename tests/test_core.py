@@ -1,7 +1,6 @@
-"""
-Tests hors ligne (aucun appel LLM) : python -m unittest discover -s tests
+"""Tests sans appel au LLM : python -m unittest discover -s tests
 
-Les tests marqués « index » sont ignorés si `python cli.py init` n'a pas été lancé.
+Un test a besoin de l'index ; il est ignoré si `python cli.py init` n'a pas été lancé.
 """
 from __future__ import annotations
 
@@ -15,13 +14,14 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from tendanz_rag.agent import RAGAgent, clean_answer, detect_products, undefined_term, ungrounded_figures
+from tendanz_rag.agent import AgentResult, RAGAgent, clean_answer, detect_products, undefined_term, ungrounded_figures
 from tendanz_rag.chunker import split_document
 from tendanz_rag.guardrails import is_injection, split_injections
-from tendanz_rag.ingest import Page, order_lines
+from tendanz_rag.ingest import Page, guess_product, order_lines
 from tendanz_rag.llm import LLMClient, LLMError
 from tendanz_rag.mcp_client import MCPToolbox, _server_env
 from tendanz_rag.store import KnowledgeBase
+from tendanz_rag.tables import _labelled_rows
 from tools import business
 
 TODAY = date(2026, 12, 30)
@@ -29,7 +29,7 @@ INDEX = os.path.exists("storage/kb.sqlite")
 
 
 def fake_embed(texts):
-    """Vecteurs déterministes sans charger le modèle."""
+    """Faux vecteurs, pour ne pas charger le modèle."""
     out = np.stack([np.bincount([ord(c) % 16 for c in t], minlength=16) for t in texts]).astype(np.float32)
     return out / np.linalg.norm(out, axis=1, keepdims=True)
 
@@ -40,7 +40,7 @@ def offline():
 
 
 class FakeLLM:
-    """Rejoue une suite de messages et garde ce qu'on lui a envoyé."""
+    """Donne des réponses écrites d'avance et garde les messages reçus."""
     last_provider = "test"
 
     def __init__(self, *replies):
@@ -92,7 +92,7 @@ class TestGuardrails(unittest.TestCase):
 class TestLayout(unittest.TestCase):
     def test_columns_are_not_interleaved(self):
         items = []
-        for i in range(6):          # gouttière à 306 pour une page de 595 : pas au centre
+        for i in range(6):          # colonnes séparées à 306, pas au centre (page de 595)
             y = 100 + 12 * i
             items += [(51, y, 305.3, y + 11, f"gauche {i}"), (311, y, 560, y + 11, f"droite {i}")]
         self.assertEqual(order_lines(items, 595), [f"gauche {i}" for i in range(6)] + [f"droite {i}" for i in range(6)])
@@ -102,6 +102,24 @@ class TestLayout(unittest.TestCase):
         c = split_document("d", "D", "MRH", [Page(4, "Texte d'introduction assez long pour former un extrait."), Page(5, body)])[-1]
         self.assertEqual((c.section, c.page_end), ("2.11 Bris des glaces", 5))
         self.assertIn("Ce qui est exclu", c.text)
+
+
+    def test_chapter_title_slightly_different_from_toc(self):
+        toc = "\n".join(f"{i}. {t} {'.' * 20} {i}" for i, t in enumerate(
+            ["Glossaire", "Vos garanties", "Vos obligations", "Tableau des franchises", "La vie du contrat"], start=1))
+        body = "4. Le tableau des franchises\nTempête : franchise générale avec un minimum de 230 euros."
+        self.assertEqual(split_document("d", "D", "MRH", [Page(1, toc), Page(2, body)])[-1].section, "4. Le tableau des franchises")
+
+
+    def test_empty_and_merged_cells_keep_their_meaning(self):
+        rows = _labelled_rows([["", "Simple", "Complet"], ["Paiement des charges", "", "X"], ["Révision", "X", "X"],
+                               ["Estimation", "350 €", None]])
+        self.assertEqual(rows[1:], ["Paiement des charges : Simple = (case vide) ; Complet = X",
+                                    "Révision : Simple = X ; Complet = X", "Estimation | 350 €"])
+
+    def test_unknown_document_is_not_filed_as_home_insurance(self):
+        self.assertEqual(guess_product("Agence immobilière, location de locaux à usage d'habitation. " * 9), "AUTRE")
+        self.assertEqual(guess_product("Contrat multirisque habitation : dégâts des eaux. " * 5), "MRH")
 
 
 class TestQuestionAnalysis(unittest.TestCase):
@@ -215,7 +233,7 @@ class TestStore(unittest.TestCase):
 
     def test_hot_add_reindex_remove(self):
         with tempfile.TemporaryDirectory() as tmp, offline():
-            a, b = KnowledgeBase(tmp), KnowledgeBase(tmp)           # deux processus simulés
+            a, b = KnowledgeBase(tmp), KnowledgeBase(tmp)           # comme l'interface et le terminal ouverts ensemble
             a.add_text(self.TEXT, "doc", "CG test", "MRH")
             self.assertEqual(len(b.search("bris des vitres")), 1)   # visible sans redémarrage
             self.assertTrue(a.add_text(self.TEXT, "doc", "CG test", "MRH")["replaced"])
@@ -257,6 +275,19 @@ class TestAgent(unittest.TestCase):
         self.assertIn("970.0", llm.seen[1][0][-1]["content"])
         self.assertEqual([s.product for s in r.cited], ["MRH"])
         self.assertEqual(r.warnings, [])
+
+    def test_follow_up_keeps_the_contract(self):
+        before = AgentResult(question="Quel est le contrat de Mme Haddad ?", answer="Le contrat CT00091 (habitation).")
+        r = RAGAgent(self.kb, llm=FakeLLM(say("Oui [1]."))).ask("Et si elle subit une tempête ?", history=[before])
+        self.assertEqual((r.products, r.tool_calls[0]["arguments"]), (["MRH"], {"contract_id": "CT00091"}))
+        r = RAGAgent(self.kb, llm=FakeLLM(say("Oui [1]."))).ask("Et pour ma voiture ?", history=[before])
+        self.assertEqual(r.products, ["AUTO"])
+
+    def test_general_question_ignores_previous_product(self):
+        before = AgentResult(question="Franchise tempête habitation ?", answer="230 euros.", products=["MRH"])
+        agent = lambda: RAGAgent(self.kb, llm=FakeLLM(say("Oui [1].")), use_mcp=False)
+        self.assertEqual(agent().ask("Quel est le délai de préavis pour résilier le contrat ?", history=[before]).products, [])
+        self.assertEqual(agent().ask("Et le délai de déclaration ?", history=[before]).products, ["MRH"])
 
     def test_agent_can_search_again(self):
         llm = FakeLLM(call("rechercher_cg", requete="déclaration vol", produit="AUTO"), say("Sous 2 jours ouvrés [2]."))

@@ -1,13 +1,8 @@
-"""
-Client LLM pour toute API compatible OpenAI (Groq, OpenAI, vLLM, Ollama…).
+"""Appels au LLM, via n'importe quelle API compatible OpenAI (Groq, OpenAI, Ollama…).
 
-Fournisseurs lus dans `.env` : LLM_* (principal) et LLM_FALLBACK_*
-(secours). LLM_FALLBACK_MODEL accepte plusieurs modèles séparés par des virgules. Sans clé
-de secours, la clé et l'adresse du principal sont réutilisées : chez Groq les quotas sont
-comptés par modèle, un autre modèle prend donc le relais.
-
-Quota atteint (HTTP 429) : une attente courte est respectée (le modèle principal répond
-mieux) ; au-delà, on tente le secours, puis on attend le délai demandé.
+Le modèle principal et les modèles de secours sont décrits dans `.env`. Chez Groq, le quota
+est compté par modèle : quand le principal est bloqué, un autre peut prendre le relais avec
+la même clé. Si l'attente est courte, on patiente quand même, car le principal répond mieux.
 """
 from __future__ import annotations
 
@@ -22,8 +17,8 @@ from .config import load_env
 
 DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_MODEL = "openai/gpt-oss-120b"
-SHORT_WAIT_S = 12        # sous ce délai, on attend le modèle principal plutôt que de basculer
-MAX_WAIT_S = 65          # attente totale acceptée sur quota avant d'abandonner
+SHORT_WAIT_S = 12        # en dessous, on attend au lieu de changer de modèle
+MAX_WAIT_S = 65          # attente totale avant d'abandonner
 
 
 class LLMError(RuntimeError):
@@ -48,7 +43,7 @@ class Provider:
     def configured(self) -> bool:
         return bool(self.api_key and self.model)
 
-    def __repr__(self) -> str:      # jamais de clé dans un repr ou un message d'erreur
+    def __repr__(self) -> str:      # utilisé dans les messages d'erreur : surtout pas la clé
         return f"{self.model} @ {self.base_url}"
 
 
@@ -90,7 +85,7 @@ class LLMClient:
         return msg
 
     def complete(self, messages: List[dict], tools: Optional[List[dict]] = None, temperature: float = 0.0) -> dict:
-        """Message assistant complet : `content` et/ou `tool_calls`."""
+        """Renvoie le message du LLM : du texte, des appels d'outils, ou les deux."""
         if not self.providers:
             raise LLMError("aucune clé LLM configurée (LLM_API_KEY dans le fichier .env)")
         waited = 0.0

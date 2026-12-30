@@ -56,7 +56,7 @@ def render(r: AgentResult) -> None:
 def index_upload(kb: KnowledgeBase, file, product: str, title: str) -> None:
     folder = os.path.join(STORAGE, "uploads")
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, slug(file.name) + ".pdf")      # nom assaini, copie conservée
+    path = os.path.join(folder, slug(file.name) + ".pdf")
     with open(path, "wb") as f:
         f.write(file.getbuffer())
     try:

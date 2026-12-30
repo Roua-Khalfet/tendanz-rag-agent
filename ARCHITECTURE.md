@@ -56,7 +56,7 @@ Ce traitement a lieu une fois par document, lors de `python cli.py init` ou d'un
 
 1. **Extraction** (`ingest.py`). Une page avec du texte est lue par PyMuPDF. Une page de moins de 100 caractères contenant une image passe par l'OCR. C'est le cas des 5 pages de la CG santé responsable.
 2. **Ordre de lecture.** Les CG sont souvent sur deux colonnes. La gouttière est repérée sur chaque page, puis la colonne gauche est lue avant la droite. Sans cela, une exclusion peut être rattachée à la mauvaise garantie.
-3. **Tableaux** (`tables.py`). Franchises, délais et niveaux de remboursement sont extraits ligne par ligne, chaque ligne restant lisible seule : `libellé : AS 1 = 100% ; AS 2 = 125%`. Si moins de 85 % du texte du tableau est récupéré, il reste dans le texte courant.
+3. **Tableaux** (`tables.py`). Franchises, délais et niveaux de remboursement sont extraits ligne par ligne, chaque ligne restant lisible seule : `libellé : AS 1 = 100% ; AS 2 = 125%`. Une case vide est notée comme telle, car elle signifie souvent « non inclus ». Si moins de 85 % du texte du tableau est récupéré, il reste dans le texte courant.
 4. **Nettoyage.** Les en-têtes et pieds de page sont reconnus à leur répétition.
 5. **Consignes cachées** (`guardrails.py`). Les phrases adressées aux IA sont retirées et journalisées avec leur page.
 6. **Découpage** (`chunker.py`). Le texte est coupé sur les titres et articles, avec 1 400 caractères au plus par extrait de texte courant. Chaque extrait garde sa page et son fil d'Ariane, par exemple `2.11 Bris des glaces > Ce qui est exclu`.
@@ -65,7 +65,7 @@ Ce traitement a lieu une fois par document, lors de `python cli.py init` ou d'un
 | Document | Produit | Pages | Extraits |
 |---|---|---|---|
 | CG3auto | AUTO | 28 | 154 |
-| CG4MRH | MRH (habitation) | 79 | 342 |
+| CG4MRH | MRH (habitation) | 79 | 347 |
 | CG1SNR | SNR (santé non responsable) | 25 | 153 |
 | CG2SR | SR (santé responsable) | 5, par OCR | 53 |
 
@@ -87,7 +87,7 @@ La recherche se fait en deux étapes.
 
 Si la question ne précise pas le produit, les places sont partagées entre les CG. « Quel est le préavis ? » obtient ainsi la règle de chaque contrat.
 
-Sur les 22 questions de référence, le bon extrait figure dans les 6 premiers 22 fois sur 22 avec le reclassement, contre 21 sans. Il est en première position 14 fois, contre 10. Ces questions ont servi au réglage : le résultat peut être plus bas sur d'autres.
+Sur les 22 questions de référence, le bon extrait figure dans les 6 premiers 22 fois sur 22 avec le reclassement, contre 21 sans. Il est en première position 12 fois, contre 9. Ces questions ont servi au réglage : le résultat peut être plus bas sur d'autres.
 
 ## 5. Le parcours d'une question
 
@@ -125,7 +125,7 @@ sequenceDiagram
 
 En cas de problème, le LLM a droit à une correction. Pour les citations, les chiffres et les calculs, un écart restant déclenche un avertissement affiché à l'utilisateur.
 
-Dans une conversation, les deux derniers échanges sont transmis au LLM pour comprendre les questions de suivi.
+Dans une conversation, les deux derniers échanges sont transmis au LLM. Une question de suivi (« Et si elle a une fuite d'eau ? ») reprend le contrat ou le produit en cours ; une question générale repart sur toutes les CG.
 
 ## 6. L'outil métier MCP
 

@@ -1,5 +1,4 @@
-"""
-Ligne de commande de l'agent.
+"""Utiliser l'agent depuis le terminal.
 
     python cli.py init                      indexe les PDF de Data/ (déjà indexés : ignorés)
     python cli.py add chemin.pdf            ajoute une CG

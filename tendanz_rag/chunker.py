@@ -1,10 +1,7 @@
-"""
-Découpage structurel des CG.
+"""Découpe les CG en suivant leurs titres.
 
-On coupe sur les titres (articles, 2.11, « > Ce qui est exclu », glossaire) et chaque
-extrait garde son fil d'Ariane : « 2.11 Bris des glaces > Ce qui est exclu ». Sans lui,
-une exclusion isolée ne dit plus à quelle garantie elle se rapporte.
-La page est suivie ligne par ligne : la citation pointe la vraie page de l'extrait.
+Chaque extrait garde le chemin de ses titres, par exemple « 2.11 Bris des glaces > Ce qui
+est exclu ». Une exclusion sortie de son contexte ne dit plus de quelle garantie elle parle.
 """
 from __future__ import annotations
 
@@ -14,7 +11,7 @@ from typing import List, Optional, Tuple
 
 _UP = "A-ZÀ-ÖØ-Þ"
 
-# (niveau, motif) — un titre de niveau n referme tous les titres de niveau >= n
+# (niveau, motif). Un titre ferme ceux de même niveau et ceux qui sont en dessous.
 _HEADINGS: List[Tuple[int, re.Pattern]] = [
     (0, re.compile(r"^(?:Titre|TITRE|Chapitre|CHAPITRE)\s+[IVXLC\d]+\b.{3,}$")),
     (2, re.compile(r"^(?:Article|ARTICLE)\s+\d+\.\d+\b.{3,}$")),
@@ -57,12 +54,18 @@ def _is_toc(text: str) -> bool:
     return len(lines) >= 5 and dotted >= 0.35 * len(lines)
 
 
-def _toc_titles(pages: List) -> set:
-    """Titres « 9. Le tableau des franchises » du sommaire : reconnus comme chapitres dans le corps.
+def _title_key(title: str) -> str:
+    """Le sommaire écrit « 9. Tableau des franchises » et la page « 9. Le tableau des franchises »."""
+    return re.sub(r"^(\d+\.)\s+(?:l[ea]s?\s+|l['’]\s*)?", r"\1 ", re.sub(r"\s+", " ", title).strip().lower())
 
-    Leur forme seule ne suffit pas, une liste numérotée d'exclusions s'écrit pareil.
+
+def _toc_titles(pages: List) -> set:
+    """Titres de chapitre relevés dans le sommaire.
+
+    « 9. Le tableau des franchises » ressemble trop à un élément de liste numérotée pour être
+    reconnu à sa seule forme.
     """
-    return {re.sub(r"\s+", " ", m.group(1)).strip()
+    return {_title_key(m.group(1))
             for p in pages if _is_toc(p.text)
             for m in re.finditer(r"^(\d{1,2}\.\s+\S.{3,90}?)\s*(?:\.{5,}|(?:\. ){5,})", p.text, re.M)}
 
@@ -78,7 +81,7 @@ def split_document(doc_id: str, doc_title: str, product: str, pages: List,
         chunks.append(Chunk(f"{doc_id}:{len(chunks):04d}", doc_id, doc_title, product,
                             lines[0][0], lines[-1][0], section, kind, text))
 
-    # 1) blocs = (niveau, fil d'Ariane, lignes)
+    # D'abord, un bloc par titre : (niveau, chemin des titres, lignes)
     stack: List[Tuple[int, str]] = []
     blocks: List[Tuple[int, str, List[Tuple[int, str]]]] = []
     tables: List[Tuple[str, int, List[str]]] = []
@@ -94,12 +97,12 @@ def split_document(doc_id: str, doc_title: str, product: str, pages: List,
             for line in p.text.splitlines():
                 if not line.strip():
                     continue
-                lv = 1 if line.strip() in chapters else heading_level(line)
+                lv = 1 if _title_key(line) in chapters else heading_level(line)
                 if lv is not None:
                     if current:
                         blocks.append((level, path(), current))
                     stack = [s for s in stack if s[0] < lv]
-                    # « 10.1 » n'appartient pas au chapitre 8 dont on aurait raté la fin
+                    # si le titre du chapitre 10 n'a pas été reconnu, 10.1 ne doit pas tomber dans le 8
                     num = re.match(r"(\d+)\.\d", line.strip())
                     if num and lv == 2:
                         stack = [s for s in stack if not re.match(r"\d", s[1]) or re.match(rf"{num[1]}\b", s[1])]
@@ -112,17 +115,17 @@ def split_document(doc_id: str, doc_title: str, product: str, pages: List,
     if current:
         blocks.append((level, path(), current))
 
-    # 2) regroupement des petites sections voisines, recoupe des longues
+    # Puis on regroupe les petits blocs voisins et on recoupe les longs
     buf: List[Tuple[int, str]] = []
     buf_section = ""
     size = lambda ls: sum(len(l) + 1 for _, l in ls)
     for lv, section, lines in blocks:
-        # une nouvelle garantie / un nouvel article ne se mélange pas avec la précédente
+        # sans mélanger deux garanties ou deux articles
         if buf and (size(buf) + size(lines) > max_chars or (lv <= 2 and size(buf) > 200)):
             emit(buf, buf_section)
             buf = []
         if size(lines) <= max_chars:
-            if not buf or lv <= 2:      # un reliquat court ne donne pas son titre à la section suivante
+            if not buf or lv <= 2:      # sinon un court reste imposerait son titre à la suite
                 buf_section = section
             buf += lines
             continue
@@ -136,7 +139,7 @@ def split_document(doc_id: str, doc_title: str, product: str, pages: List,
     if buf:
         emit(buf, buf_section)
 
-    # 3) tableaux : l'en-tête est répété dans chaque morceau
+    # Un tableau coupé en deux répète son en-tête
     for section, page_no, rows in tables:
         if not rows:
             continue

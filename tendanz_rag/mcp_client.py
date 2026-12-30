@@ -1,8 +1,6 @@
-"""
-Client MCP : lance le serveur d'outils (stdio), découvre ses outils et les appelle.
+"""Client MCP : démarre le serveur d'outils, liste ses outils et les appelle.
 
-Si le serveur ne démarre pas, `available` vaut False et l'agent continue avec les CG
-seules, en le signalant.
+Si le serveur ne démarre pas, `available` vaut False et l'agent se contente des CG.
 """
 from __future__ import annotations
 
@@ -17,7 +15,7 @@ SERVER_SCRIPT = os.path.join(ROOT, "tools", "mcp_server.py")
 
 
 def _server_env() -> Dict[str, str]:
-    """Environnement du serveur, sans les clés d'API : il n'en a pas besoin."""
+    """Le serveur n'a pas besoin des clés d'API, on ne les lui transmet pas."""
     return {k: v for k, v in os.environ.items() if not k.upper().endswith(("KEY", "TOKEN", "SECRET"))}
 
 
@@ -64,7 +62,7 @@ class MCPToolbox:
         return [t.name for t in self._tools]
 
     def tool_schemas(self) -> List[dict]:
-        """Outils découverts, au format « function calling » OpenAI."""
+        """Les outils du serveur, au format attendu par l'API du LLM."""
         return [{"type": "function", "function": {
             "name": t.name, "description": " ".join((t.description or "").split()),
             "parameters": _slim(t.input_schema)}} for t in self._tools]
@@ -80,7 +78,7 @@ class MCPToolbox:
 
 
 def _slim(schema: Any) -> Any:
-    """Retire les `title` générés par Pydantic (jetons inutiles à chaque appel)."""
+    """Enlève les `title` ajoutés par Pydantic, qui consomment des jetons pour rien."""
     if isinstance(schema, dict):
         return {k: _slim(v) for k, v in schema.items() if not (k == "title" and isinstance(v, str))}
     if isinstance(schema, list):

@@ -12,6 +12,8 @@ L'outil métier est ce document manquant : il donne les garanties souscrites, le
 flowchart TD
     U[Gestionnaire] --> I[Interface web ou ligne de commande]
     I --> A[Agent : boucle LLM + outils]
+   
+   
     A -->|rechercher_cg| R[Recherche hybride + reclassement]
     R --> K[(Index des CG, SQLite)]
     A -->|MCP, stdio| M[Serveur MCP : Dispositions Particulières]
@@ -81,8 +83,8 @@ Contre-exemple utile : pour un vol sur le contrat CT00131, les CG décrivent bie
 
 | | Bon extrait en 1er | Dans les 3 premiers | Dans les 6 premiers |
 |---|---|---|---|
-| Vecteurs + BM25 | 10/22 | 17/22 | 21/22 |
-| Avec reclassement | 14/22 | 21/22 | 22/22 |
+| Vecteurs + BM25 | 9/22 | 17/22 | 21/22 |
+| Avec reclassement | 12/22 | 20/22 | 22/22 |
 
 Ce jeu est petit et a servi à régler la recherche : il détecte les régressions, il ne prédit pas la performance sur d'autres questions.
 

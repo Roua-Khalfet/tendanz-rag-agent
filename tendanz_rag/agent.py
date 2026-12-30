@@ -1,15 +1,8 @@
-"""
-Agent : boucle d'appels d'outils au-dessus des CG (RAG) et de l'outil métier (MCP).
+"""L'agent : il cherche dans les CG, appelle l'outil métier si besoin, puis relit sa réponse.
 
-  1. Préparation déterministe : un contrat cité (CT…) est lu via MCP, ce qui donne le
-     produit réel ; une première recherche dans les CG est faite sur ce produit.
-  2. Boucle : le LLM répond, ou demande un outil : `rechercher_cg` (nouvelle recherche)
-     ou un outil métier découvert sur le serveur MCP. Il peut enchaîner, par exemple
-     lire un préavis dans les CG puis le passer au calcul de date.
-  3. Contrôle : citations existantes, montants et délais retrouvés dans les sources.
-
-L'étape 1 garantit que la réponse s'appuie toujours sur des extraits, même si le LLM
-ne pense pas à chercher.
+On ne laisse pas le LLM décider seul de chercher ou non : le dossier du contrat cité et une
+première série d'extraits lui sont toujours fournis. Il peut ensuite relancer une recherche
+ou enchaîner les outils, par exemple lire un préavis dans les CG puis calculer la date limite.
 """
 from __future__ import annotations
 
@@ -25,8 +18,8 @@ from .llm import LLMClient, LLMError
 from .mcp_client import MCPToolbox
 from .store import KnowledgeBase, SearchHit
 
-MAX_ROUNDS = 5          # tours LLM avant réponse obligatoire
-MAX_SOURCES = 14        # extraits transmis au maximum pour une question
+MAX_ROUNDS = 5          # au dernier tour, le LLM doit répondre
+MAX_SOURCES = 14        # au-delà, on dépasse vite le quota de jetons par minute
 KNOWN_PRODUCTS = ("AUTO", "MRH", "SR", "SNR")
 
 SYSTEM_PROMPT = """Tu aides des gestionnaires d'assurance à exploiter les Conditions Générales (CG). Nous sommes le {today}.
@@ -90,8 +83,8 @@ class AgentResult:
     sources: List[Source] = field(default_factory=list)
     tool_calls: List[dict] = field(default_factory=list)
     products: List[str] = field(default_factory=list)
-    warnings: List[str] = field(default_factory=list)      # à lire avant d'utiliser la réponse
-    notes: List[str] = field(default_factory=list)         # traçabilité
+    warnings: List[str] = field(default_factory=list)      # affichés en évidence
+    notes: List[str] = field(default_factory=list)         # simples précisions
     error: Optional[str] = None
     model: Optional[str] = None
 
@@ -100,12 +93,12 @@ class AgentResult:
         return [s for s in self.sources if s.cited]
 
 
-# --------------------------------------------------------------------------- analyse de la question
+# Analyse de la question
 
 _CONTRACT = re.compile(r"\bCT\d{4,}\b", re.I)
 _KEYWORDS = {
     "AUTO": r"\bauto|vehicule|voiture|conduct|permis|pare.?brise|bonus|malus|collision|remorque",
-    "MRH": r"habitation|logement|maison|appartement|locataire|degats? des eaux|mrh|mobilier|cambriol|toiture|veranda|piscine",
+    "MRH": r"habitation|logement|maison|appartement|locataire|degats? des eaux|fuite d.eau|mrh|mobilier|cambriol|toiture|veranda|piscine",
     "SANTE": r"\bsante|honorair|optam|medecin|hospitali|optique|dentaire|mutuelle|lunettes|ticket moderateur|consultation"
              r"|generaliste|specialiste|orthodont|prothese",
     "DOMMAGE": r"bris de|\bglaces?\b|incendie|\bvol\b|tempete|catastrophe",
@@ -113,7 +106,7 @@ _KEYWORDS = {
 
 
 def detect_products(question: str) -> List[str]:
-    """Produits visés ; liste vide = question générale, on cherche dans toutes les CG."""
+    """Produits dont parle la question. Liste vide : on cherchera dans toutes les CG."""
     q = normalize(question)
     if re.search(r"non.responsable|\bsnr\b", q):
         both = re.search(r"\bsr\b|(?<!non )(?<!non-)\bresponsable", re.sub(r"non.responsable", "", q))
@@ -125,15 +118,35 @@ def detect_products(question: str) -> List[str]:
     return found or (["AUTO", "MRH"] if "DOMMAGE" in hit else [])
 
 
+_FOLLOW_UP = re.compile(r"^(?:et|mais|donc|alors|avec|dans ce cas)\b|(?<!-)\b(?:elle|lui)\b|\b(?:ce|cette|son|sa|ses) (?:contrat|client|cliente"
+                        r"|dossier|garantie|franchise|plafond|sinistre|echeance|formule|niveau)\b")
+
+
+def is_follow_up(question: str) -> bool:
+    """« Et si elle a une fuite ? » prolonge l'échange, « Quel est le préavis pour résilier ? » non."""
+    q = normalize(question).strip()
+    return bool(_FOLLOW_UP.search(q)) or len(q.split()) <= 4
+
+
+def contract_in_progress(history: List[AgentResult]) -> List[str]:
+    """Le contrat du dernier échange, s'il n'y en a qu'un."""
+    if not history:
+        return []
+    last = history[-1]
+    ids = _CONTRACT.findall(" ".join([last.question, last.answer] + [str(c["arguments"]) for c in last.tool_calls]))
+    ids = list(dict.fromkeys(i.upper() for i in ids))
+    return ids if len(ids) == 1 else []
+
+
 _DAMAGE = re.compile(r"tempete|grele|vol\b|cambriol\w*|incendie|degats? des eaux|fuite|bris de glaces?|bris des glaces|pare.?brise"
                      r"|catastrophe naturelle|collision|accident|dommages? electriques?|vandalisme")
 
 
 def complementary_queries(question: str, products: List[str]) -> List[str]:
-    """Aspects que la question implique sans les nommer.
+    """Recherches à ajouter pour ce que la question sous-entend.
 
-    « Quelle indemnité pour une tempête ? » suppose la franchise propre à cette garantie, écrite dans
-    un tableau loin de la garantie elle-même ; une résiliation, la règle générale à l'échéance.
+    Exemple : pour estimer l'indemnité d'une tempête, il faut la franchise, or elle se trouve
+    dans un tableau situé bien loin de la description de la garantie.
     """
     q = normalize(question)
     out = []
@@ -151,7 +164,7 @@ def complementary_queries(question: str, products: List[str]) -> List[str]:
 
 
 def undefined_term(question: str, kb: KnowledgeBase) -> Optional[str]:
-    """Terme dont on demande la définition et qu'aucune CG n'emploie (« conducteur inexpérimenté »)."""
+    """Le terme à définir, si aucune CG ne l'emploie (cas de « conducteur inexpérimenté »)."""
     m = re.search(r"(?:qu['’ ]?est[- ]ce qu['’ ]?(?:un|une|on|le|la|l)?|d[ée]finition (?:de |d['’])?|que (?:signifie|veut dire)|"
                   r"c['’]est quoi|qu['’]entend[- ]on par|d[ée]finir)\s*(?:une?\s|les?\s|la\s|l['’])?(.{3,80}?)\s*[?.!]*$",
                   question.strip(), re.I)
@@ -161,7 +174,7 @@ def undefined_term(question: str, kb: KnowledgeBase) -> Optional[str]:
     return m.group(1) if missing else None
 
 
-# --------------------------------------------------------------------------- contrôle de la réponse
+# Contrôle de la réponse
 
 _WORDS = {w: i for i, w in enumerate(
     "zero un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize".split())}
@@ -170,7 +183,7 @@ _NUM = r"\d{1,3}(?:[ .\u00a0\u202f]\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?"
 
 
 def _values(raw: str) -> set:
-    """Lectures possibles d'un nombre : « 3.000 » peut valoir 3000 ou 3."""
+    """Les CG écrivent parfois « 3.000 » pour 3000 : on garde les deux lectures."""
     s = re.sub(r"[ \u00a0\u202f]", "", raw)
     out = {float(s.replace(",", "."))} if s.replace(",", ".").count(".") <= 1 else set()
     if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?", s):
@@ -179,7 +192,7 @@ def _values(raw: str) -> set:
 
 
 def ungrounded_figures(answer: str, evidence: str) -> List[str]:
-    """Montants, taux et délais de la réponse introuvables dans les sources."""
+    """Montants, taux et délais cités dans la réponse mais absents des sources."""
     known = {v for m in re.finditer(_NUM, evidence) for v in _values(m.group())}
     known |= {_WORDS[w] for w in re.findall(r"[a-z]+", normalize(evidence)) if w in _WORDS}
     out = []
@@ -195,7 +208,7 @@ def clean_answer(text: str) -> str:
     return re.sub(r"[ \u00a0\u202f]+\[", " [", text).strip()
 
 
-# --------------------------------------------------------------------------- agent
+# Agent
 
 class RAGAgent:
     def __init__(self, kb: KnowledgeBase, llm: Optional[LLMClient] = None, use_mcp: bool = True,
@@ -215,18 +228,24 @@ class RAGAgent:
                 res.warnings.append("Outil métier indisponible (serveur MCP) : réponse limitée aux CG.")
             return await self._run(res, box if box.available else None, product, k, history or [])
 
-    # ------------------------------------------------------------------
     async def _run(self, res: AgentResult, box: Optional[MCPToolbox], product: Optional[str], k: int,
                    history: List[AgentResult]) -> AgentResult:
         q = res.question
-        # 1) préparation déterministe
+        follow_up = bool(history) and is_follow_up(q)
+        contracts = list(dict.fromkeys(c.upper() for c in _CONTRACT.findall(q)))
+        detected = detect_products(q)
+        inherited = not contracts and follow_up
+        if inherited:
+            contracts = contract_in_progress(history)
         contract_products: List[str] = []
         if box:
-            for cid in list(dict.fromkeys(c.upper() for c in _CONTRACT.findall(q)))[:3]:
+            for cid in contracts[:3]:
                 raw = await self._call(res, box, "get_contract", {"contract_id": cid})
                 contract_products += re.findall(r'"produit": "(\w+)"', raw)
+        if inherited and detected and not set(detected) & set(contract_products):
+            contract_products = []      # la question est passée à un autre produit
         res.products = ([product.upper()] if product else list(dict.fromkeys(contract_products))
-                        or detect_products(q) or (history[-1].products if history else []))
+                        or detected or (history[-1].products if follow_up else []))
         scope = self._scope(res.products)
         extra = complementary_queries(q, res.products)
         n = len(set(scope) & set(self.kb.products())) or len(self.kb.products())
@@ -254,7 +273,6 @@ class RAGAgent:
             f"QUESTION : {q}\n{note}\nEXTRAITS\n{context or '(aucun extrait trouvé)'}"
             + (f"\n\nRÉSULTATS D'OUTILS DÉJÀ OBTENUS\n{prefetched}" if prefetched else ""))})
 
-        # 2) boucle d'outils
         tools = [SEARCH_TOOL] + (box.tool_schemas() if box else [])
         corrected = False
         try:
@@ -265,7 +283,7 @@ class RAGAgent:
                 try:
                     msg = self.llm.complete(messages, tools=None if last else tools)
                 except LLMError:
-                    if res.answer:      # la correction a échoué : on garde la première réponse, avertissements compris
+                    if res.answer:      # correction impossible : mieux vaut garder la première réponse
                         break
                     raise
                 calls = msg.get("tool_calls") or []
@@ -279,7 +297,7 @@ class RAGAgent:
                 problems = self._problems(res, term)
                 if corrected or not problems:
                     break
-                corrected = True        # une seule passe de correction, outils compris
+                corrected = True        # une seule relecture, sinon on épuise le quota
                 messages += [{"role": "assistant", "content": res.answer}, {"role": "user", "content": (
                     "Contrôle automatique : " + " ".join(problems) + " Corrige, en appelant un outil si nécessaire, puis "
                     "réécris la réponse complète sans mentionner ce contrôle.")}]
@@ -289,12 +307,11 @@ class RAGAgent:
             return res
         res.model = self.llm.last_provider
 
-        # 3) contrôle
         self._verify(res)
         return res
 
     def _scope(self, products: List[str]) -> List[str]:
-        """Un produit ajouté par l'utilisateur, hors des quatre connus, reste toujours cherché."""
+        """On ne sait pas reconnaître un produit ajouté (animaux, voyage…) : on le garde dans la recherche."""
         return products + [p for p in self.kb.products() if p not in KNOWN_PRODUCTS] if products else []
 
     async def _dispatch(self, res: AgentResult, box: Optional[MCPToolbox], name: str, raw_args: Any, k: int) -> str:
@@ -314,7 +331,7 @@ class RAGAgent:
             res.tool_calls[-1]["result"] = "Extraits " + ", ".join(f"[{n}]" for n in seen) if seen else "Aucun extrait"
             return text or f"Aucun nouvel extrait (déjà fournis : {seen})."
         if box and name in box.names:
-            for c in res.tool_calls:                       # appel identique : on ne le refait pas
+            for c in res.tool_calls:                       # le LLM redemande parfois la même chose
                 if c["tool"] == name and c["arguments"] == args:
                     return c["result"]
             return await self._call(res, box, name, args)
@@ -326,7 +343,7 @@ class RAGAgent:
         return out
 
     def _add_sources(self, res: AgentResult, hits: List[SearchHit]) -> str:
-        """Numérote les nouveaux extraits et retourne leur texte pour le LLM."""
+        """Numérote les extraits pas encore vus et prépare leur texte pour le LLM."""
         known = {s.text for s in res.sources}
         blocks = []
         for h in hits:
@@ -347,7 +364,7 @@ class RAGAgent:
 
     @staticmethod
     def _uncomputed(res: AgentResult) -> bool:
-        """Question chiffrée sur un contrat, réponse chiffrée, mais aucun calcul fait par l'outil."""
+        """Vrai si le LLM annonce un montant pour un contrat sans être passé par l'outil de calcul."""
         tools = {c["tool"] for c in res.tool_calls}
         asked = re.search(r"\d\s*(?:€|euro)", res.question, re.I) and re.search(
             r"rembours|indemni|touch|combien|estim|reste a charge", normalize(res.question))
@@ -360,7 +377,7 @@ class RAGAgent:
         cited = {int(n) for n in re.findall(r"\[(\d+)\]", res.answer)}
         if cited - {s.n for s in res.sources}:
             out.append("Des citations renvoient à des extraits qui n'existent pas.")
-        # Un refus ou un « je ne sais pas » bref n'a pas à citer.
+        # un refus ou un « je ne sais pas » n'a rien à citer
         if res.sources and not cited and "(outil" not in res.answer and len(res.answer) > 250:
             out.append("Aucun extrait n'est cité : ajoute [n] après chaque affirmation tirée des CG.")
         missing = ungrounded_figures(res.answer, self._evidence(res))
@@ -395,7 +412,7 @@ class RAGAgent:
 
     @staticmethod
     def _extractive_answer(res: AgentResult) -> str:
-        """Sans LLM : on montre les extraits et résultats bruts plutôt qu'une page vide."""
+        """LLM en panne : on montre au moins les extraits trouvés."""
         for s in res.sources[:3]:
             s.cited = True
         lines = ["Réponse rédigée indisponible. Extraits les plus pertinents :"]

@@ -1,11 +1,9 @@
-"""
-Mesure de la recherche : la bonne page est-elle dans les k premiers extraits ?
+"""Est-ce que la recherche retrouve la bonne page ?
 
-    python tests/eval_retrieval.py            # nécessite l'index (python cli.py init)
+    python tests/eval_retrieval.py            # l'index doit exister (python cli.py init)
     python tests/eval_retrieval.py --compare  # avec et sans reclassement
 
-Pages = rang dans le PDF fourni. Réponses attendues relevées à la main dans les CG.
-Seule la recherche est évaluée (pas de LLM, aucun coût).
+Les pages attendues ont été relevées à la main dans les PDF. Le LLM n'est pas appelé.
 """
 import os
 import sys

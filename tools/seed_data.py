@@ -1,15 +1,8 @@
-"""
-Génère le portefeuille synthétique de l'outil métier (tools/synthetic_data.sqlite).
+"""Génère le portefeuille synthétique : python tools/seed_data.py
 
-    python tools/seed_data.py
-
-Aucune donnée réelle. La base joue le rôle des DISPOSITIONS PARTICULIÈRES : garanties
-souscrites, franchises, plafonds, conducteurs, échéance. Les noms de garanties reprennent
-ceux des CG fournies, pour que l'agent puisse rapprocher les deux.
-
-Les 9 premiers contrats sont écrits à la main (scénarios de démonstration), les autres
-sont tirés au sort sous contraintes (âge du permis, sinistre postérieur à l'effet,
-indemnité versée seulement si la garantie est souscrite).
+Tout est inventé. Les noms de garanties reprennent ceux des CG pour que l'agent puisse faire
+le lien. Les neuf contrats de SCENARIOS servent à la démonstration, les autres sont tirés au
+sort en restant cohérents (permis obtenu après 18 ans, sinistre postérieur à l'effet...).
 """
 from __future__ import annotations
 
@@ -20,7 +13,7 @@ from datetime import date, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(HERE, "synthetic_data.sqlite")
-REF = date(2026, 12, 30)            # date de génération : la base est reproductible
+REF = date(2026, 12, 30)            # date fixe, pour régénérer toujours la même base
 
 SCHEMA = """
 CREATE TABLE clients (client_id TEXT PRIMARY KEY, nom TEXT, prenom TEXT, date_naissance TEXT, ville TEXT);
@@ -33,7 +26,7 @@ CREATE TABLE sinistres (sinistre_id TEXT PRIMARY KEY, contrat_id TEXT REFERENCES
     date_sinistre TEXT, montant_dommage REAL, indemnite_versee REAL, statut TEXT);
 """
 
-# formule -> [(garantie, franchise, plafond)] ; plafond None = sans limitation de somme
+# Par formule : (garantie, franchise, plafond). None = sans limitation de somme.
 RC = ("Responsabilité civile", 0, None)
 AUTO = {
     "Tiers": [RC],
@@ -55,7 +48,7 @@ MRH = {"Essentielle": (INC, CLIM, EAU), "Confort": (INC, CLIM, EAU, VOL), "Inté
 # (id, nom, prénom, naissance, ville, produit, formule, effet, statut, cotisation, garanties, franchise novice, conducteurs)
 SCENARIOS = [
     ("CT00011", "Lemoine", "Élodie", "1977-03-30", "Lille", "MRH", "Intégrale", "2021-04-27", "en vigueur", 325.0,
-     _mrh(150, *MRH["Intégrale"]), None, []),                               # tempête : franchise 150 < minimum CG
+     _mrh(150, *MRH["Intégrale"]), None, []),                               # franchise inférieure au minimum des CG pour une tempête
     ("CT00021", "Rousseau", "Karim", "1986-04-08", "Lyon", "AUTO", "Tiers étendu", "2023-04-15", "en vigueur", 565.0,
      AUTO["Tiers étendu"], 800, [("Karim Rousseau", "principal", "2006-10-20")]),
     ("CT00031", "Marchand", "Hugo", "1979-02-23", "Nantes", "AUTO", "Tous risques", "2024-06-29", "en vigueur", 987.0,
@@ -64,13 +57,13 @@ SCENARIOS = [
     ("CT00061", "Marchand", "Sonia", "1990-07-25", "Bordeaux", "SNR", "AS 3", "2024-12-01", "en vigueur", 640.0,
      [("Soins courants", 0, None), ("Hospitalisation", 0, None), ("Optique", 0, None), ("Dentaire", 0, None)], None, []),
     ("CT00071", "Bertrand", "Hugo", "1972-11-07", "Toulouse", "MRH", "Essentielle", "2020-02-03", "en vigueur", 286.0,
-     _mrh(300, *MRH["Essentielle"]), None, []),                             # bris des glaces NON souscrit
+     _mrh(300, *MRH["Essentielle"]), None, []),                             # sans bris des glaces
     ("CT00081", "Chevalier", "Nadia", "1976-09-29", "Toulouse", "AUTO", "Tous risques", "2023-07-03", "suspendu", 861.0,
      AUTO["Tous risques"], 800, [("Nadia Chevalier", "principal", "1996-02-26")]),
     ("CT00091", "Haddad", "Amel", "1989-04-06", "Rennes", "MRH", "Confort", "2023-05-15", "en vigueur", 377.0,
      _mrh(250, *MRH["Confort"]), None, []),
     ("CT00131", "Sadi", "Manon", "1992-07-10", "Marseille", "AUTO", "Tiers", "2022-10-15", "en vigueur", 412.0,
-     AUTO["Tiers"], 800, [("Manon Sadi", "principal", "2012-01-08")]),      # vol NON souscrit
+     AUTO["Tiers"], 800, [("Manon Sadi", "principal", "2012-01-08")]),      # sans garantie vol
     ("CT00151", "Ferrand", "Inès", "1981-04-19", "Nantes", "SR", "CS2", "2019-03-01", "en vigueur", 351.0,
      [("Soins courants", 0, None), ("Hospitalisation", 0, None), ("Optique", 0, None), ("Dentaire", 0, None)], None, []),
 ]

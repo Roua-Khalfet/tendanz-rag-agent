@@ -1,12 +1,10 @@
-"""
-Logique de l'outil métier « Dispositions Particulières » (sans dépendance à MCP).
+"""Dispositions Particulières des clients et calculs qui en dépendent.
 
-Les CG renvoient sans cesse aux Dispositions Particulières pour la franchise, le plafond
-ou les garanties souscrites. Ce module fournit ce maillon manquant et les calculs associés.
+Les CG y renvoient sans cesse pour la franchise, le plafond ou les garanties souscrites.
 
-Principe : l'outil ne contient aucune règle d'indemnisation des CG. Quand un calcul en dépend (préavis,
-franchise minimale, réduction d'indemnité, taux de remboursement), la valeur est un
-PARAMÈTRE que l'agent doit lire dans les CG et citer. L'outil complète le RAG sans le doubler.
+Les règles d'indemnisation des CG ne sont pas recopiées ici. Quand un calcul a besoin d'un
+préavis, d'une franchise minimale ou d'un taux, l'agent doit le lire dans les CG et le passer
+en paramètre. Si une CG change, ce fichier n'a pas à changer.
 """
 from __future__ import annotations
 
@@ -24,7 +22,7 @@ RULES_PATH = os.path.join(HERE, "rules.json")
 NOTICE = "Données synthétiques ; estimation d'aide à la décision, à valider par un gestionnaire."
 
 
-# --------------------------------------------------------------------------- utilitaires
+# Utilitaires
 
 def _connect() -> sqlite3.Connection:
     if not os.path.exists(DB_PATH):
@@ -63,7 +61,7 @@ def _full_years(start: date, end: date) -> int:
 
 
 def _next_renewal(product: str, effet: date, today: date) -> date:
-    """Prochaine échéance. SR : 12 mois puis 1er janvier (art. 4 des CG SR) ; sinon date anniversaire."""
+    """Date anniversaire, sauf en SR : 12 mois puis chaque 1er janvier (article 4 des CG)."""
     first = _add_months(effet, 12)
     if product == "SR" and today >= first:
         return date(today.year + 1, 1, 1)
@@ -82,7 +80,7 @@ def _contract(conn: sqlite3.Connection, contract_id: str) -> sqlite3.Row:
     return row
 
 
-# Vocabulaire courant -> début du nom de garantie (normalisé)
+# Mots du client et garantie correspondante, sans accents
 _SYNONYMS = {
     "bris de glace": "bris des glaces", "pare-brise": "bris des glaces", "pare brise": "bris des glaces",
     "vitre": "bris des glaces", "cambriolage": "vol", "vandalisme": "vol", "tempete": "tempete", "grele": "tempete",
@@ -108,11 +106,11 @@ def _find_guarantee(rows: List[sqlite3.Row], asked: str) -> Optional[sqlite3.Row
     return None
 
 
-# --------------------------------------------------------------------------- 1. dossier
+# Dossier
 
 def get_contract(contract_id: Optional[str] = None, client_name: Optional[str] = None,
                  today: Optional[date] = None) -> Dict[str, Any]:
-    """Dispositions Particulières d'un contrat, ou des contrats d'un client."""
+    """Le dossier d'un contrat, ou de tous les contrats d'un client."""
     if not contract_id and not client_name:
         raise ValueError("Indiquez un identifiant de contrat (ex. CT00021) ou un nom de client.")
     today = today or date.today()
@@ -160,10 +158,10 @@ def get_contract(contract_id: Optional[str] = None, client_name: Optional[str] =
         conn.close()
 
 
-# --------------------------------------------------------------------------- 2. sinistre
+# Sinistre
 
 def _working_days(start: date, end: date) -> int:
-    """Jours du lundi au vendredi écoulés après `start` (jours fériés non déduits)."""
+    """Jours du lundi au vendredi après `start`. Les jours fériés ne sont pas déduits."""
     return sum((start + timedelta(days=i)).weekday() < 5 for i in range(1, (end - start).days + 1))
 
 
@@ -172,7 +170,7 @@ def estimate_claim(contract_id: str, guarantee: str, damage_amount: float,
                    novice_driver: bool = False, minimum_franchise: float = 0.0,
                    wear_rate_pct: float = 0.0, reduction_pct: float = 0.0,
                    today: Optional[date] = None) -> Dict[str, Any]:
-    """Contrôle la garantie puis estime : montant - vétusté - franchise, plafond, puis réduction."""
+    """Vérifie la garantie, puis applique dans l'ordre vétusté, franchise, plafond et réduction."""
     if damage_amount <= 0:
         raise ValueError("Le montant du dommage doit être positif.")
     if not (0 <= wear_rate_pct <= 100 and 0 <= reduction_pct <= 100) or minimum_franchise < 0:
@@ -244,11 +242,11 @@ def estimate_claim(contract_id: str, guarantee: str, damage_amount: float,
             "points_a_verifier": checks + ["Exclusions et conditions de garantie des CG."], "avertissement": NOTICE}
 
 
-# --------------------------------------------------------------------------- 3. santé
+# Santé
 
 def estimate_health_refund(contract_id: str, act: str, expense: float, rate_pct: float,
                            other_refunds: float = 0.0) -> Dict[str, Any]:
-    """Remboursement complémentaire = taux CG x base - part du régime obligatoire, limité à la dépense."""
+    """Taux des CG x base, moins la part de la Sécurité sociale, sans dépasser la dépense."""
     if expense <= 0 or rate_pct <= 0 or other_refunds < 0:
         raise ValueError("Dépense et taux doivent être positifs.")
     acts = _rules()["base_remboursement"]
@@ -264,8 +262,8 @@ def estimate_health_refund(contract_id: str, act: str, expense: float, rate_pct:
         raise ValueError(f"Le contrat {c['contrat_id']} est un contrat {c['produit']}, pas un contrat santé.")
     base, ro_rate = acts[key]["base_eur"], acts[key]["taux_regime_obligatoire_pct"]
     flat = min(acts[key]["participation_forfaitaire_eur"], base * ro_rate / 100)
-    ro = base * ro_rate / 100                       # part RO avant participation forfaitaire
-    # La participation forfaitaire (contrat responsable ou non) reste à la charge de l'assuré.
+    ro = base * ro_rate / 100                       # avant participation forfaitaire
+    # Les deux CG santé laissent la participation forfaitaire à la charge de l'assuré
     left = max(0.0, expense - ro - other_refunds)
     refund = min(max(0.0, base * rate_pct / 100 - ro - other_refunds), left)
     return {
@@ -284,10 +282,10 @@ def estimate_health_refund(contract_id: str, act: str, expense: float, rate_pct:
         "avertissement": NOTICE}
 
 
-# --------------------------------------------------------------------------- 4. résiliation
+# Résiliation
 
 def termination_deadline(contract_id: str, notice_months: int, today: Optional[date] = None) -> Dict[str, Any]:
-    """Date limite d'envoi pour résilier à la prochaine échéance, selon le préavis lu dans les CG."""
+    """Dernier jour pour envoyer la résiliation avant la prochaine échéance."""
     if not 0 < notice_months <= 12:
         raise ValueError("Le préavis doit être compris entre 1 et 12 mois.")
     today = today or date.today()
@@ -311,7 +309,7 @@ def termination_deadline(contract_id: str, notice_months: int, today: Optional[d
     return out
 
 
-# --------------------------------------------------------------------------- 5. portefeuille
+# Portefeuille
 
 def list_contracts(product: Optional[str] = None) -> Dict[str, Any]:
     conn = _connect()

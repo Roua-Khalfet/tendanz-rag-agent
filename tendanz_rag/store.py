@@ -1,15 +1,11 @@
-"""
-Base de connaissances : index persistant (SQLite) et recherche hybride.
+"""Index des CG (SQLite) et recherche.
 
-Un document ajouté est interrogeable à la question suivante, sans redémarrage. Si un
-autre processus modifie `kb.sqlite` (CLI pendant que l'interface tourne), l'index en
-mémoire est relu avant la recherche.
+La recherche présélectionne des extraits en mélangeant vecteurs et mots-clés, puis un
+cross-encoder les relit avec la question pour les reclasser. Les poids ont été réglés avec
+tests/eval_retrieval.py.
 
-Deux étages :
-  1. présélection = 0,55 vecteurs + 0,25 BM25 + 0,20 couverture des termes de la question
-     (reformulations / termes exacts et sigles / extrait qui parle de TOUTE la question) ;
-  2. reclassement par un cross-encoder multilingue, qui lit question et extrait ensemble.
-Le gain du second étage se mesure avec `python tests/eval_retrieval.py --compare`.
+Avant chaque recherche, on vérifie si la base a changé : un PDF ajouté depuis l'interface ou
+le terminal est donc pris en compte tout de suite.
 """
 from __future__ import annotations
 
@@ -29,10 +25,10 @@ import numpy as np
 from .chunker import Chunk, split_document
 from .ingest import Document, Page, extract_pdf, normalize
 
-# e5-small : 512 jetons par extrait. MiniLM multilingue, essayé d'abord, coupe à
-# 128 jetons : la fin des extraits (souvent la franchise) n'était pas vectorisée.
+# MiniLM, essayé en premier, ne lit que 128 jetons : la fin des extraits, où se trouve
+# souvent la franchise, était ignorée. e5-small en lit 512.
 EMBED_MODEL = "intfloat/multilingual-e5-small"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 2      # à augmenter si le modèle ou les tables changent
 W_VECTOR, W_BM25, W_COVER = 0.55, 0.25, 0.20
 RERANK_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
 W_RERANK, POOL = 0.5, 16
@@ -64,7 +60,7 @@ _RERANKER = None
 
 
 def rerank(query: str, texts: List[str]) -> Optional[np.ndarray]:
-    """Scores ramenés à [0, 1], ou None si le modèle est indisponible (hors ligne) : on garde l'étage 1."""
+    """Scores entre 0 et 1, ou None si le modèle n'a pas pu être chargé."""
     global _RERANKER
     if _RERANKER is False:
         return None
@@ -80,7 +76,7 @@ def rerank(query: str, texts: List[str]) -> Optional[np.ndarray]:
     return (s - s.min()) / (s.max() - s.min()) if s.max() > s.min() else np.zeros(len(texts))
 
 
-# --------------------------------------------------------------------------- lexical
+# Lexical
 
 _STOPWORDS = set("""
 au aux avec ce ces cet cette dans de des du elle en est et eux il ils je la le les leur leurs lui ma mais me
@@ -91,7 +87,7 @@ plus sans sous entre fait faire peut dois doit client contrat contrats assurance
 
 
 def terms(text: str) -> List[str]:
-    """Termes porteurs de sens, sans accents et sommairement singularisés."""
+    """Mots utiles à la recherche, sans accents ni pluriel (approximatif, mais suffisant ici)."""
     out = []
     for t in re.findall(r"[a-z0-9]+", normalize(text)):
         if len(t) <= 2 and not t.isdigit() or t in _STOPWORDS:
@@ -123,7 +119,7 @@ class BM25:
         return out
 
     def coverage(self, query: List[str]) -> np.ndarray:
-        """Part de la question présente dans l'extrait, pondérée par la rareté des termes."""
+        """Part de la question retrouvée dans l'extrait ; un mot rare compte davantage."""
         q = {t: self.idf(t) for t in set(query) if self.df.get(t)}
         total = sum(q.values())
         if not total:
@@ -131,7 +127,7 @@ class BM25:
         return np.array([sum(w for t, w in q.items() if t in tf) / total for tf in self.tf], dtype=np.float32)
 
 
-# --------------------------------------------------------------------------- index
+# Index
 
 @dataclass
 class SearchHit:
@@ -152,8 +148,8 @@ class KnowledgeBase:
         self._load()
 
     def _ensure_schema(self) -> None:
-        # L'index est dérivé des PDF : si son format ou le modèle change, on le reconstruit
-        # plutôt que de mélanger des vecteurs incompatibles.
+        # Des vecteurs issus de deux modèles ne se comparent pas : on repart de zéro,
+        # l'index se reconstruit à partir des PDF.
         with self._conn:
             if self._conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 self._conn.execute("DROP TABLE IF EXISTS documents")
@@ -166,7 +162,7 @@ class KnowledgeBase:
                 chunk_id TEXT PRIMARY KEY, doc_id TEXT, doc_title TEXT, product TEXT, page_start INTEGER,
                 page_end INTEGER, section TEXT, kind TEXT, text TEXT, embedding BLOB)""")
 
-    # ---------------- chargement ----------------
+    # Chargement
     def _signature(self) -> tuple:
         return (self._conn.execute("PRAGMA data_version").fetchone()[0],
                 *self._conn.execute("SELECT COUNT(*), COALESCE(MAX(added_at), 0) FROM documents").fetchone())
@@ -186,10 +182,10 @@ class KnowledgeBase:
             self._load()
             return True
 
-    # ---------------- ajout / suppression ----------------
+    # Ajout / suppression
     def add_document(self, doc: Document, doc_id: str, title: Optional[str] = None,
                      product: Optional[str] = None) -> dict:
-        """Indexe (ou réindexe) un document extrait. Transaction unique : jamais d'index à moitié écrit."""
+        """Indexe un document, ou le remplace s'il existe déjà."""
         title, product = title or doc.title or doc_id, (product or doc.product or "AUTRE").upper()
         chunks = split_document(doc_id, title, product, doc.pages)
         if not chunks:
@@ -235,7 +231,7 @@ class KnowledgeBase:
         self._load()
         return n > 0
 
-    # ---------------- lecture ----------------
+    # Lecture
     def documents(self) -> List[dict]:
         with self._lock:
             cur = self._conn.execute("SELECT * FROM documents ORDER BY product, doc_id")
@@ -255,23 +251,23 @@ class KnowledgeBase:
         return all(self._bm25.df.get(t) for t in terms(word))
 
     def terms_missing_from(self, question: str, products: Iterable[str]) -> List[str]:
-        """Mots de la question connus d'autres CG mais absents de celles visées.
+        """Mots de la question que les CG visées n'emploient jamais.
 
-        Exiger qu'ils existent ailleurs écarte les tournures de l'utilisateur (« touchera-t-il »).
+        On ne garde que ceux présents dans une autre CG, sinon des mots courants comme
+        « touchera » seraient signalés à tort.
         """
         scope = {p.upper() for p in products}
         present = {t for c, tf in zip(self._chunks, self._bm25.tf) if c.product in scope for t in tf}
         return [w for w in dict.fromkeys(re.findall(r"[^\W\d_]{6,}", question))
                 if (t := terms(w)) and t[0] not in present and self._bm25.df.get(t[0])] if scope else []
 
-    # ---------------- recherche ----------------
+    # Recherche
     def search(self, query: str, k: int = 6, products: Optional[Iterable[str]] = None,
                use_reranker: bool = True) -> List[SearchHit]:
-        """Les k meilleurs extraits.
+        """Renvoie les k meilleurs extraits.
 
-        Plusieurs produits possibles (question générale) : on réserve les places à parts égales.
-        « Quel est le préavis ? » a une réponse différente par contrat ; un simple top-k
-        ne montrait que le contrat auto.
+        Si plusieurs produits sont possibles, chacun a sa part. Sans cela, « Quel est le
+        préavis ? » ne remontait que le contrat auto, alors que la règle varie selon le contrat.
         """
         with self._lock:
             self.reload_if_changed()
@@ -285,7 +281,7 @@ class KnowledgeBase:
         q = terms(query)
         cos, lex, cover = vectors @ embed_query(query), bm25.scores(q), bm25.coverage(q)
 
-        def norm(a: np.ndarray) -> np.ndarray:      # étalé sur les seuls extraits candidats
+        def norm(a: np.ndarray) -> np.ndarray:      # min et max pris sur les seuls candidats
             lo, hi = float(a[idx].min()), float(a[idx].max())
             return (a - lo) / (hi - lo) if hi - lo > 1e-9 else np.zeros_like(a)
 
