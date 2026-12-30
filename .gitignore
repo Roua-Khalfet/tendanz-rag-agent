@@ -1,0 +1,28 @@
+# Secrets — ne jamais committer
+.env
+.env.local
+
+# Index généré (reconstruit par `python cli.py init`)
+storage/*.sqlite
+storage/*.sqlite-journal
+storage/*.wal
+
+# Cache Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Éditeurs / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Sorties temporaires
+_tmp/
+*.tmp
+*.log
