@@ -51,6 +51,29 @@ def embed_texts(texts: List[str]) -> np.ndarray:
 # BM25
 # ---------------------------------------------------------------------------
 
+# Longueur maximale d'un jeton d'un seul tenant : un mot OCR collé
+# (« lescontratsindividuels ») est un jeton unique et ne peut plus être retrouvé
+# par une requête normale. Au-delà de cette longueur on le découpe en morceaux.
+_MAX_TOKEN = 24
+
+
+def _tokens(text: str) -> List[str]:
+    """Jetons BM25, avec découpe des mots collés par l'OCR.
+
+    Un mot de plus de 24 lettres est découpé en tranches de 4 caractères qui se
+    chevauchent : « lescontratsindividuels » donne « lesc, esc o… » — un mot de
+    recherche comme « contrat » y est alors présent tel quel, sans réécrire le
+    texte extrait.
+    """
+    out: List[str] = []
+    for tok in re.findall(r"[a-z0-9]+", normalize_for_search(text)):
+        if len(tok) > _MAX_TOKEN:
+            out.extend(tok[i:i + 4] for i in range(0, len(tok) - 3))
+        else:
+            out.append(tok)
+    return out
+
+
 class BM25:
     def __init__(self, k1: float = 1.5, b: float = 0.75):
         self.k1, self.b = k1, b
@@ -62,8 +85,7 @@ class BM25:
 
     @staticmethod
     def tokenize(text: str) -> List[str]:
-        text = normalize_for_search(text)
-        return re.findall(r"[a-z0-9]+", text)
+        return _tokens(text)
 
     def add(self, text: str):
         toks = self.tokenize(text)
@@ -322,6 +344,17 @@ class KnowledgeBase:
         if q_terms:
             for i, c in enumerate(self._chunks):
                 cover[i] = len(q_terms & content_terms(c.text)) / len(q_terms)
+            # Texte collé par l'OCR : « lescontratsindividuels » ne donne aucun jeton
+            # « contrat ». On recompte les termes de la question présents comme
+            # sous-chaîne du texte débarrassé de ses espaces.
+            for i, c in enumerate(self._chunks):
+                if cover[i] >= 1.0:
+                    continue
+                flat = re.sub(r"[^a-z0-9]+", "", normalize_for_search(c.text))
+                if len(flat) < len(c.text) * 0.85:      # texte normal : rien à rattraper
+                    continue
+                found = sum(1 for t in q_terms if t in flat)
+                cover[i] = max(cover[i], found / len(q_terms))
 
         # Reclassement : un extrait qui ne reprend aucun terme métier de la question
         # est relégué derrière ceux qui la recouvrent (les vecteurs seuls ramènent
