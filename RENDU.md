@@ -1,112 +1,113 @@
 # Agent RAG et outil métier : rendu
 
-## 1. Le besoin
+## Le point de départ
 
-Un gestionnaire qui lit « La garantie s'applique sous réserve de la franchise générale mentionnée aux Dispositions Particulières » n'a pas sa réponse. Les CG décrivent le contrat type ; le contrat du client est ailleurs. Les CG auto et habitation fournies renvoient 175 fois aux Dispositions Particulières, qui ne font pas partie du lot.
+« La garantie s'applique sous réserve de la franchise générale mentionnée aux Dispositions Particulières. » Les CG auto et habitation fournies renvoient 175 fois à ces fameuses Dispositions Particulières, qui ne font pas partie du lot.
 
-L'outil métier est ce document manquant : il donne les garanties souscrites, les franchises, les plafonds, l'échéance et les conducteurs d'un contrat, et fait les calculs qui en dépendent. Les données sont synthétiques.
+C'est tout le problème du gestionnaire. Les CG lui disent comment fonctionne le contrat en général, mais pas ce que *ce client-là* a souscrit, ni avec quelle franchise. Un agent qui ne lit que les CG peut répondre « oui, la tempête est couverte », mais pas « l'indemnité serait d'environ 970 € ».
 
-## 2. Architecture
+J'ai donc construit l'outil métier autour de ce document manquant.
+
+## L'outil : les Dispositions Particulières du client
+
+L'outil donne accès à un portefeuille de 24 contrats fictifs : garanties souscrites, franchises, plafonds, échéance, conducteurs, sinistres passés. Il fait aussi les calculs qui en découlent. L'agent y accède par un serveur MCP, qui propose cinq fonctions :
+
+| Fonction | À quoi elle sert |
+|---|---|
+| `get_contract` | Consulter le dossier d'un client |
+| `estimate_claim` | Vérifier qu'une garantie est souscrite et estimer l'indemnité |
+| `estimate_health_refund` | Estimer le remboursement d'une consultation |
+| `termination_deadline` | Trouver la date limite pour résilier |
+| `list_contracts` | Parcourir le portefeuille |
+
+Pour un gestionnaire, l'intérêt est de ne plus passer d'un PDF de 79 pages au dossier du client, puis à la calculatrice.
+
+Je me suis fixé une règle : **l'outil ne recopie aucune règle d'indemnisation des CG**. S'il faut une franchise minimale, un taux ou un préavis pour calculer, l'agent doit le lire dans les CG, le citer, puis le transmettre à l'outil. L'outil complète ainsi les CG sans les remplacer, et une nouvelle version des CG n'oblige pas à le modifier.
+
+Les calculs sont faits par du code et non par le LLM, qui peut rater une soustraction avec beaucoup d'assurance.
+
+## Trois questions qui ont besoin des deux
+
+**« Contrat CT00011 : une tempête a causé 1 200 € de dégâts à la toiture. Quelle indemnité estimer ? »**
+
+Le dossier du client indique une franchise de 150 €. On serait tenté de répondre 1 050 €. Mais les CG habitation (p. 66) imposent un minimum de 230 € pour une tempête. La bonne estimation est donc 1 200 − 230 = **970 €**.
+
+**« Contrat CT00021 : voiture volée, valeur 12 000 €. Le client ne peut pas justifier de l'antivol exigé au contrat. Quelle indemnité ? »**
+
+Le dossier confirme que le vol est couvert, avec 400 € de franchise. Les CG auto (p. 8) ajoutent que l'indemnité est réduite de moitié si l'assuré ne justifie pas des moyens de prévention prévus. On obtient (12 000 − 400) × 50 % = **5 800 €**.
+
+**« Avant quelle date le client du contrat CT00091 doit-il résilier pour partir à l'échéance ? »**
+
+La question ne dit pas de quelle assurance il s'agit. C'est le dossier qui l'apprend : une habitation, avec une échéance au 15 mai. Les CG habitation (p. 67) demandent deux mois de préavis, contre un seul en auto. Le client doit donc envoyer sa demande au plus tard le **15 mars**.
+
+Un dernier cas montre l'inverse. Pour un vol sur le contrat CT00131, les CG auto décrivent bien une garantie vol, mais ce client est assuré au tiers : l'indemnité est de 0 €.
+
+## Comment ça marche
 
 ```mermaid
 flowchart TD
-    U[Gestionnaire] --> I[Interface web ou ligne de commande]
-    I --> A[Agent : boucle LLM + outils]
-   
-   
-    A -->|rechercher_cg| R[Recherche hybride + reclassement]
-    R --> K[(Index des CG, SQLite)]
-    A -->|MCP, stdio| M[Serveur MCP : Dispositions Particulières]
-    M --> D[(Portefeuille synthétique)]
-    A --> V[Contrôle : citations, chiffres, calculs]
-    V --> I
-    P[PDF ajouté à tout moment] --> E[Extraction, OCR, retrait des consignes cachées]
-    E --> C[Découpage par article] --> K
+    U[Gestionnaire] --> A[Agent]
+    A -->|cherche dans les CG| R[Recherche]
+    R --> K[(Index des CG)]
+    A -->|consulte le contrat, calcule| M[Serveur MCP]
+    M --> D[(Contrats fictifs)]
+    A --> V[Relecture : citations, chiffres, calculs]
+    V --> S[Réponse sourcée]
+    P[Nouveau PDF] --> E[Lecture, nettoyage, découpage] --> K
 ```
 
-Une question suit trois étapes :
+Quand une question arrive, l'agent lit d'abord le dossier si un contrat est cité, et cherche toujours dans les CG. Ce choix n'est pas laissé au LLM : s'il décidait de répondre de mémoire, on perdrait la traçabilité. Il peut ensuite relancer une recherche ou appeler les outils, dans une limite de cinq tours.
 
-1. **Préparation.** Si un contrat est cité, son dossier est lu par MCP : le produit recherché est alors celui du contrat, pas celui que la question laisse supposer. Une première recherche dans les CG est toujours faite.
-2. **Boucle.** Le LLM répond, relance une recherche ou appelle un outil, et peut enchaîner.
-3. **Contrôle.** Le programme vérifie que les citations existent et que les montants, taux et délais figurent dans les sources. En cas d'écart, le LLM corrige une fois ; si l'écart demeure, un avertissement s'affiche.
+Avant l'affichage, le programme relit la réponse. Les extraits cités existent-ils ? Les montants et les délais se trouvent-ils dans les sources ? Si quelque chose cloche, le LLM a droit à une correction. Si un chiffre ou une citation pose encore problème, un avertissement s'affiche.
 
-## 3. L'outil métier
+Un PDF ajouté depuis l'interface est interrogeable dès la question suivante. Le fonctionnement détaillé est dans [ARCHITECTURE.md](ARCHITECTURE.md).
 
-| Outil MCP | Apport | Valeur à lire d'abord dans les CG |
-|---|---|---|
-| `get_contract` | Garanties, franchises, plafonds, échéance, conducteurs, sinistres | |
-| `estimate_claim` | Contrôle de la garantie et estimation de l'indemnité | Franchise minimale, vétusté, réduction |
-| `estimate_health_refund` | Remboursement d'une consultation | Taux selon le niveau et l'ancienneté |
-| `termination_deadline` | Date limite d'envoi d'une résiliation | Préavis en mois |
-| `list_contracts` | Liste du portefeuille | |
+## Les choix techniques, et ce qui les a motivés
 
-**L'outil complète le RAG sans le doubler.** Il ne contient pas les règles d'indemnisation des CG. Quand un calcul en dépend, la règle est un paramètre que l'agent doit trouver dans les CG et citer. Si une CG change, l'outil n'a pas à être modifié.
+La plupart viennent d'un problème rencontré avec les documents.
 
-**Les calculs sont faits par du code**, pas par le LLM : ils sont détaillés, reproductibles et testés.
+- **La mise en page.** Les CG sont en partie sur deux colonnes, et une lecture naïve mélange les clauses. Une exclusion peut alors se retrouver sous la mauvaise garantie. Le texte est donc remis dans l'ordre, colonne par colonne.
+- **Les tableaux.** Dans l'assistance habitation, l'aide-ménagère vaut « Non, Oui, Non, Non » selon la formule. Une première version perdait les valeurs répétées. Quand il y a un risque de confusion, chaque valeur est maintenant enregistrée avec le nom de sa colonne.
+- **Le scan.** La CG santé responsable est une image. L'OCR par défaut collait les mots entre eux ; un modèle prévu pour l'alphabet latin a réglé le problème.
+- **Le découpage.** Il suit les articles, et chaque extrait garde le titre de sa garantie. « Ce qui est exclu » ne veut rien dire tout seul.
+- **Les embeddings.** Le premier modèle essayé, MiniLM, ne lisait que le début des extraits, alors que la franchise est souvent à la fin. `multilingual-e5-small` lit quatre fois plus de texte.
+- **La recherche.** Elle combine le sens (vecteurs) et les mots exacts (BM25), utiles pour les sigles et les numéros d'article. Un second modèle relit ensuite les meilleurs extraits pour les reclasser.
 
-## 4. Questions qui obligent à combiner les CG et l'outil
+À l'inverse, je n'ai pas ajouté de base vectorielle dédiée ni de framework d'agent. Pour environ 700 extraits, SQLite suffit, et une boucle écrite directement est plus facile à relire et à contrôler.
 
-### « Contrat CT00011 : une tempête a causé 1 200 € de dégâts à la toiture. Quelle indemnité estimer ? »
+La recherche est mesurée sur 22 questions dont la bonne page a été relevée dans les PDF :
 
-- Outil : la garantie est souscrite, la franchise générale du client est de 150 €.
-- CG habitation, p. 66 : pour une tempête, la franchise générale s'applique « avec un minimum de 230 euros ».
-- Résultat : 1 200 − 230 = **970 €**. Avec le dossier seul, on annoncerait 1 050 €.
-
-### « Contrat CT00021 : voiture volée, valeur 12 000 €. Le client ne peut pas justifier de l'antivol exigé au contrat. Quelle indemnité ? »
-
-- Outil : vol souscrit, franchise de 400 €, plafond de 20 000 €.
-- CG auto, p. 8 : l'indemnité vol est réduite de 50 % si l'assuré ne justifie pas des moyens de prévention prévus.
-- Résultat : (12 000 − 400) × 50 % = **5 800 €**.
-
-### « Avant quelle date le client du contrat CT00091 doit-il résilier pour partir à l'échéance ? »
-
-- Outil : contrat habitation, échéance le 15 mai.
-- CG habitation, p. 67 : préavis de deux mois. Il est d'un mois en auto : le produit du dossier est donc déterminant.
-- Résultat : envoi au plus tard le **15 mars**.
-
-Contre-exemple utile : pour un vol sur le contrat CT00131, les CG décrivent bien une garantie vol, mais le client est assuré au tiers. La réponse est 0 €.
-
-## 5. Choix techniques
-
-| Choix | Raison |
-|---|---|
-| Lecture par colonnes et tableaux extraits à part | Les CG sont sur deux colonnes ; l'ordre brut du PDF mélange les clauses |
-| OCR avec modèle latin | La CG santé responsable est un scan ; ce modèle garde les accents et les espaces |
-| Découpage par article, avec fil d'Ariane | « Ce qui est exclu » n'a de sens qu'avec le nom de la garantie |
-| Embeddings `multilingual-e5-small` | Lit 512 jetons par extrait ; MiniLM multilingue s'arrête à 128 et ignorait la fin des clauses |
-| Vecteurs + BM25 | Les reformulations d'un côté, les sigles et numéros d'article de l'autre |
-| Reclassement par cross-encoder | Gain mesuré ci-dessous, pour 1 à 2 secondes par question |
-| SQLite | Quelques centaines d'extraits : une base vectorielle dédiée n'apporterait rien |
-| Boucle d'agent écrite à la main | Peu de code, chaque étape est lisible et contrôlable |
-
-**Qualité de la recherche**, sur 22 questions dont la bonne page a été relevée à la main (`python tests/eval_retrieval.py --compare`) :
-
-| | Bon extrait en 1er | Dans les 3 premiers | Dans les 6 premiers |
+| Le bon extrait est… | en 1re position | dans les 3 premiers | dans les 6 premiers |
 |---|---|---|---|
-| Vecteurs + BM25 | 9/22 | 17/22 | 21/22 |
+| Sans reclassement | 9/22 | 17/22 | 21/22 |
 | Avec reclassement | 12/22 | 20/22 | 22/22 |
 
-Ce jeu est petit et a servi à régler la recherche : il détecte les régressions, il ne prédit pas la performance sur d'autres questions.
+Ces résultats sont à prendre avec prudence : le jeu est petit et il a servi aux réglages. Il permet surtout de voir si une modification dégrade la recherche.
 
-## 6. Incertitude et fiabilité
+## Quand l'agent ne sait pas
 
-**Consignes cachées.** La CG habitation contient quatre passages adressés aux assistants IA (p. 14, 20, 42 et 68), qui demandent d'ignorer le contrat ou de répondre hors sujet. Ils sont retirés à l'indexation et conservés dans un journal consultable. Le texte contractuel voisin est gardé. La détection repose sur des formulations types ; en seconde barrière, le LLM a pour consigne de traiter les extraits comme des données.
+En assurance, une réponse fausse mais bien écrite est pire qu'une absence de réponse. L'agent doit donc savoir dire qu'il ne sait pas.
 
-**Ce que les CG ne disent pas :**
+**Un piège dans les documents.** La CG habitation contient quatre phrases adressées aux assistants IA (p. 14, 20, 42 et 68), qui leur demandent par exemple d'ignorer la question. Elles sont retirées à l'indexation, sans toucher aux clauses voisines, et l'interface le signale. La détection repose sur des formulations types : une tournure inédite pourrait passer. Le LLM a donc aussi pour consigne de ne jamais obéir au contenu d'un extrait.
 
-- *Conducteur inexpérimenté* : le terme n'existe dans aucune CG fournie. L'agent le dit, puis indique les notions voisines sans les confondre.
-- *Dépassements d'honoraires en santé responsable* : le contrat renvoie à un tableau de garanties absent du PDF fourni. Le modèle principal ne conclut ni oui ni non ; un modèle de secours peut encore répondre « non couvert » à tort.
-- *Préavis de résiliation* sans préciser le contrat : la règle est donnée pour chaque produit.
+**Des questions sans réponse dans les CG.** Deux exemples de l'énoncé sont dans ce cas :
 
-**Pannes.** Sans serveur MCP, l'agent répond avec les CG et le signale. Sans LLM, il affiche les extraits trouvés.
+- Le « conducteur inexpérimenté » n'est défini nulle part. L'agent le dit, puis indique les notions proches, comme l'apprenti conducteur, sans les confondre.
+- Pour les dépassements d'honoraires en santé responsable, les CG renvoient à un tableau de garanties qui n'est pas dans le PDF. L'agent ne répond donc ni oui ni non, et indique quel document consulter.
 
-## 7. Limites
+**Une question ambiguë.** « Quel est le préavis pour résilier ? » n'a pas la même réponse selon le contrat. L'agent donne la règle des quatre produits.
 
-- L'estimation ne vérifie pas les exclusions ni les circonstances du sinistre : elle les rappelle dans « À vérifier ».
-- Le contrôle des chiffres repère une valeur absente des sources, pas une valeur réelle attribuée à la mauvaise règle. D'où l'accès direct aux extraits cités.
-- Les bases de remboursement santé (`tools/rules.json`) et le seuil de conducteur novice sont des hypothèses d'exercice.
-- Les jours ouvrés ne tiennent pas compte des jours fériés.
-- Les pages citées sont les rangs dans le fichier PDF ; la numérotation imprimée peut différer.
-- La question et les extraits sont envoyés au fournisseur LLM. Avec de vraies données clients, il faudrait un modèle hébergé en interne ou un contrat adapté, ainsi qu'une gestion des accès.
+**Une panne.** Si le serveur MCP ne répond plus, l'agent travaille avec les CG seules et le signale. Si le LLM est indisponible, il affiche les extraits les plus pertinents.
 
-**Suite envisagée** : évaluer les réponses complètes avec des gestionnaires, brancher l'outil sur le système de gestion réel, gérer les versions d'une même CG selon la date de souscription.
+## Ce que l'agent ne fait pas
+
+- **Il ne décide pas.** L'estimation ne vérifie ni les exclusions ni les circonstances du sinistre. Le gestionnaire retrouve ces points dans « À vérifier ».
+- **Il ne repère pas toutes ses erreurs.** La relecture automatique détecte un chiffre inventé, mais pas un vrai chiffre appliqué à la mauvaise règle. C'est pour cela que les extraits cités sont toujours consultables.
+- **Il répond moins bien avec un modèle de secours.** Quand le quota du modèle principal est atteint, un autre prend le relais. Sur les dépassements d'honoraires, il peut par exemple conclure « non couvert » à tort.
+- **Il s'appuie sur quelques hypothèses.** Les bases de remboursement santé et la définition du conducteur novice (moins de 3 ans de permis) ne viennent pas des CG. Elles sont regroupées dans `tools/rules.json`. Les jours fériés ne sont pas pris en compte dans les délais.
+- **Il cite la page du fichier PDF**, qui peut différer du numéro imprimé.
+- **Il n'est pas prêt pour de vraies données.** Les questions et les extraits sont envoyés à un service externe, Groq. Avec de vrais clients, il faudrait un modèle hébergé en interne et une gestion des accès.
+
+## Et ensuite ?
+
+Je commencerais par faire tester l'agent à des gestionnaires, car leurs questions seraient le meilleur jeu d'évaluation. Viendraient ensuite la connexion au vrai système de gestion, puis le suivi des versions : les CG applicables à un client sont celles de son contrat, pas forcément les dernières publiées.

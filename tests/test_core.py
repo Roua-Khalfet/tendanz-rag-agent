@@ -331,6 +331,15 @@ class TestAgent(unittest.TestCase):
         r = RAGAgent(self.kb, llm=FakeLLM(say("Oui.")), use_mcp=False).ask("Frais vétérinaires après un accident de voiture ?")
         self.assertIn("ANIMAUX", {s.product for s in r.sources})
 
+    def test_extracts_of_a_document_stay_together(self):
+        self.kb.add_text("Article 1 - Soins\n" + "Les frais vétérinaires du chien sont remboursés à 80 % après un accident. " * 3
+                         + "\nArticle 2 - Délai\n" + "Pour le chien, un accident est garanti 48 heures après la souscription. " * 4,
+                         "pet", "CG Animaux", "ANIMAUX")
+        r = RAGAgent(self.kb, llm=FakeLLM(say("Oui.")), use_mcp=False).ask("Mon chien a eu un accident, quel remboursement ?")
+        place = [s.n for s in r.sources if s.product == "ANIMAUX"]
+        self.assertEqual(len(place), 2)
+        self.assertEqual(place[1], place[0] + 1)
+
     def test_degraded_modes(self):
         down = lambda: MCPToolbox(args=["-c", "raise SystemExit(1)"])
         r = RAGAgent(self.kb, llm=FakeLLM(LLMError("panne")), toolbox_factory=down).ask("Franchise tempête habitation ?")
